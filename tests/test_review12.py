@@ -642,3 +642,106 @@ def test_retry_does_not_share_a_copy_that_was_already_counted(app, tmp_path, mon
     pump(app.root, lambda: not app.organizing)
     assert app.run_info.done == 1 and app.run_info.already == 1
     assert len(list((src / "已分類").rglob("*.png"))) == 2
+
+
+def fail_commit(m, store):
+    """每一句 SQL 都成功，最後 COMMIT 才失敗：前面做的必須全部收回。"""
+    real = store._db
+
+    class NoCommit:
+        commit = staticmethod(_full)
+
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+    m.setattr(store, "_db", NoCommit())
+
+
+def test_a_failed_write_leaves_nothing_half_done(tmp_path, monkeypatch):
+    store = WorkStore(tmp_path / "w")
+    a, b = make_image(tmp_path / "a.png", (1, 1, 1)), make_image(tmp_path / "b.png", (2, 2, 2))
+    store.save_decision(a, CONFIRMED, "紅")
+    store.save_decision(b, CONFIRMED, "綠")
+    with monkeypatch.context() as m:
+        fail_commit(m, store)
+        with pytest.raises(sqlite3.OperationalError):
+            store.rename_decisions({"紅": "綠", "綠": "紅"})
+        for _again in range(3):  # 每次失敗後都要看：互換重複套用偶數次剛好會變回原樣，只看最後會漏掉
+            assert (store.load_decision(a)[1], store.load_decision(b)[1]) == ("綠", "紅")
+            assert not store.save_unsaved()
+    assert store.save_unsaved()
+    store.close()
+    store = WorkStore(tmp_path / "w")
+    assert (store.load_decision(a)[1], store.load_decision(b)[1]) == ("綠", "紅")
+    store.close()
+
+
+def test_discarded_analysis_results_are_reported(tmp_path, monkeypatch):
+    store = WorkStore(tmp_path / "w")
+    a = make_image(tmp_path / "a.png", (1, 1, 1))
+    assert not store.write_problem
+    with monkeypatch.context() as m:
+        fail_commit(m, store)
+        with pytest.raises(sqlite3.OperationalError):
+            store.save_decision(a, CONFIRMED, "綠")
+    assert NO_SPACE in store.write_problem  # 同一筆交易裡的辨識結果一起收回了，使用者要知道
+    store.close()
+
+
+def test_clearing_also_forgets_what_was_not_saved_yet(tmp_path, monkeypatch):
+    store = WorkStore(tmp_path / "w")
+    a = make_image(tmp_path / "a.png", (1, 1, 1))
+    with monkeypatch.context() as m:
+        fill_disk(m, store)
+        with pytest.raises(sqlite3.OperationalError):
+            store.save_decision(a, CONFIRMED, "綠")
+    store.clear()
+    assert not store.has_unsaved() and store.save_unsaved() and store.load_decision(a) is None
+    store.close()
+
+
+@needs_display
+def test_a_rename_that_was_not_saved_is_reported_and_retried(app, tmp_path, monkeypatch):
+    from tkinter import messagebox
+
+    src = tmp_path / "p"
+    a = make_image(src / "a.png", (250, 1, 10))
+    run_analysis(app, src)
+    app.tree.select_all()
+    app.assign("綠")
+    app.items = []  # 清單裡沒有要存的決定：只剩改名這件事
+    shown = []
+    monkeypatch.setattr(messagebox, "showwarning", lambda title, text, **k: shown.append(text))
+    with monkeypatch.context() as m:
+        fill_disk(m, app.store)
+        app.set_categories(*SWAPPED)
+        pump(app.root, lambda: shown)
+    app._warn_unsaved()
+    assert not app.store.has_unsaved() and app.store.load_decision(a) == (CONFIRMED, "紅")
+
+
+@needs_display
+def test_closing_asks_first_when_choices_are_still_not_saved(app, tmp_path, monkeypatch):
+    import media_sorter.app as app_module
+    from tkinter import messagebox
+
+    src = tmp_path / "p"
+    a = make_image(src / "a.png", (250, 1, 10))
+    run_analysis(app, src)
+    asked, closed = [], []
+    monkeypatch.setattr(app_module, "save_settings", lambda s: None)
+    monkeypatch.setattr(app, "shutdown", lambda: closed.append(1))
+    monkeypatch.setattr(app.root, "destroy", lambda: None)
+    answer = {"close": False}
+    monkeypatch.setattr(messagebox, "askyesno", lambda title, text, **k: asked.append(text) or answer["close"])
+    with monkeypatch.context() as m:
+        fill_disk(m, app.store)
+        app.tree.select_all()
+        app.assign("綠")
+        app.on_close()
+        assert len(asked) == 1 and "還沒能存到磁碟" in asked[0] and not closed and not app.stop_event.is_set()
+        answer["close"] = True
+        app.on_close()
+        assert len(asked) == 2 and len(closed) == 1
+    app.on_close()  # 有空間了：存好直接關，不再問
+    assert len(asked) == 2 and len(closed) == 2 and app.store.load_decision(a) == (CONFIRMED, "綠")

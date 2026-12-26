@@ -2597,6 +2597,11 @@ class App:
         if self.model_task_running and not messagebox.askyesno(
                 APP_NAME, "正在下載或檢查 AI 模型。現在關閉的話這次的下載會中斷，下次要重新下載還沒完成的檔案。\n\n確定要關閉嗎？"):
             return
+        if self.store is not None and not self.store.save_unsaved() and not messagebox.askyesno(
+                APP_NAME, "你改過的分類還沒能存到磁碟（磁碟可能滿了，或檔案被其他程式鎖住）。\n\n現在關閉的話，這些修改會遺失；"
+                          "如果剛改過分類的名稱，以前指定過的檔案下次可能會顯示成錯的分類，請重新檢查。\n\n"
+                          "建議先按「否」，清出一些空間再關閉。仍然要關閉嗎？", icon="warning", default="no"):
+            return
         self.stop_event.set()
         self.settings.update(
             last_folder=self.folder_var.get().strip(), include_subfolders=self.subfolders_var.get(),
