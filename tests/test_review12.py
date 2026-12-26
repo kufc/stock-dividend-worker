@@ -730,11 +730,11 @@ def test_closing_asks_first_when_choices_are_still_not_saved(app, tmp_path, monk
     run_analysis(app, src)
     asked, closed = [], []
     monkeypatch.setattr(app_module, "save_settings", lambda s: None)
-    monkeypatch.setattr(app, "shutdown", lambda: closed.append(1))
-    monkeypatch.setattr(app.root, "destroy", lambda: None)
     answer = {"close": False}
     monkeypatch.setattr(messagebox, "askyesno", lambda title, text, **k: asked.append(text) or answer["close"])
-    with monkeypatch.context() as m:
+    with monkeypatch.context() as stay, monkeypatch.context() as m:  # 離開時要還原：沒真的關掉的視窗會影響後面的測試
+        stay.setattr(app, "shutdown", lambda: closed.append(1))
+        stay.setattr(app.root, "destroy", lambda: None)
         fill_disk(m, app.store)
         app.tree.select_all()
         app.assign("綠")
@@ -743,5 +743,6 @@ def test_closing_asks_first_when_choices_are_still_not_saved(app, tmp_path, monk
         answer["close"] = True
         app.on_close()
         assert len(asked) == 2 and len(closed) == 1
-    app.on_close()  # 有空間了：存好直接關，不再問
-    assert len(asked) == 2 and len(closed) == 2 and app.store.load_decision(a) == (CONFIRMED, "綠")
+        m.undo()
+        app.on_close()  # 有空間了：存好直接關，不再問
+        assert len(asked) == 2 and len(closed) == 2 and app.store.load_decision(a) == (CONFIRMED, "綠")
