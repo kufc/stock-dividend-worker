@@ -2127,6 +2127,7 @@ class App:
         if info is None or self.organizing or self.analysis_running():
             return
         ops = self._current_ops_for(info.remaining_ops())
+        info = self.run_info  # 輸出資料夾改過時，_current_ops_for 會換成新的一次整理
         if ops:
             append = info.log_path if info.log_path is not None and info.log_path.exists() else None
             self._begin_copy(ops, append)
@@ -2136,6 +2137,10 @@ class App:
         還沒複製成功的檔案裡，現在的計畫不包含的（被略過了）就不複製；計畫算不出來時維持原本的。"""
         wanted = {os.path.normcase(str(op.src)) for op in remaining}
         plan = self._compute_plan()
+        moved = self.run_info is not None and not _same_folder(plan.output, self.run_info.output)
+        if plan.problem and moved:  # 新選的輸出資料夾不能用：回第 3 步說明原因，不能默默複製到舊的地方
+            self.show_step(3)
+            return []
         if plan.problem or not plan.ops:
             return remaining if plan.problem else []
         ops = [op for op in plan.ops if os.path.normcase(str(op.src)) in wanted]
@@ -2143,6 +2148,14 @@ class App:
         if info is not None:
             # 這次整理剛建立的複本屬於別的原檔（來源裡有內容相同的檔案時），不能拿來當作「已經整理過」
             ops = [replace(op, existing=None) if op.existing in info.created else op for op in ops]
+            if moved and ops:
+                # 一份整理紀錄只對應一個輸出資料夾（移除複本、處理原檔都靠它判斷範圍），所以改過之後要另開一份
+                self.run_info = RunInfo(ops, plan.source, plan.output, created=set(info.created))
+                if info.done:
+                    self.run_info.warnings.append(
+                        f"輸出資料夾改過了，所以這次另開一份整理紀錄。之前已複製的 {info.done} 個在 {info.output}，"
+                        "要處理那些檔案請到「整理紀錄」選之前那一份")
+                return ops
             keep = [op for op in info.ops if str(op.src) in info.done_sources]
             info.ops = keep + ops  # 「完成」頁與之後的重試都以新的計畫為準
         return ops

@@ -295,3 +295,48 @@ def test_summary_numbers_add_up_in_every_mode(app, tmp_path):
         assert len(app.plan.ops) == count
         assert app.page3.summary_var.get() == f"會複製 {count} 個檔案到分類資料夾：{text}", mode
     assert Path(app.plan.ops[0].src).exists()
+
+
+# ------------------------------------------------------------------ 失敗後改了輸出資料夾再重試
+def _partial_run(app, tmp_path, monkeypatch):
+    src = tmp_path / "photos"
+    for i in range(3):
+        make_image(src / f"{i}.png", (250, i, 10))
+    real = organizer._copy_no_clobber
+
+    def flaky(a, b):
+        if a.name == "1.png":
+            raise PermissionError(13, "Permission denied", str(a))
+        return real(a, b)
+
+    run_analysis(app, src)
+    with monkeypatch.context() as m:
+        m.setattr(organizer, "_copy_no_clobber", flaky)
+        copy_all(app)
+    assert app.run_info.done == 2 and len(app.run_info.failures) == 1
+    return src
+
+
+@needs_display
+def test_retry_into_another_output_folder_gets_its_own_log(app, tmp_path, monkeypatch):
+    src = _partial_run(app, tmp_path, monkeypatch)
+    old, other = app.run_info, tmp_path / "other"
+    app.output_var.set(str(other))
+    app.retry_remaining()
+    pump(app.root, lambda: not app.organizing and app.run_info.done == 1)
+    assert app.run_info.log_path != old.log_path and app.run_info.output == other and not app.items
+    assert "之前已複製的 2 個" in app.page4.result_var.get()
+    second = organizer.undo(app.run_info.log_path)
+    assert second.done == 1 and not list(other.rglob("*.png"))  # 新資料夾裡的那一份移得掉
+    assert organizer.undo(old.log_path).done == 2 and not list((src / "已分類").rglob("*.png"))
+    assert len(list(src.glob("*.png"))) == 3
+
+
+@needs_display
+def test_retry_with_an_unusable_new_output_explains_instead_of_using_the_old_one(app, tmp_path, monkeypatch):
+    src = _partial_run(app, tmp_path, monkeypatch)
+    before = app.run_info
+    app.output_var.set(str(src))
+    app.retry_remaining()
+    assert not app.organizing and app.step == 3 and "不能就是來源資料夾" in app.plan.problem
+    assert app.run_info is before and before.done == 2
