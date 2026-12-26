@@ -25,6 +25,7 @@
 
 from __future__ import annotations
 
+import bisect
 import codecs
 import csv
 import errno
@@ -33,6 +34,7 @@ import io
 import os
 import re
 import shutil
+import stat
 import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -120,51 +122,80 @@ class PlannedOp:
     dst: Path
     category: str
     existing: Path | None = None  # 目的資料夾裡看起來已經有這個檔案的複本（大小與修改時間相同）；執行時逐位元組確認後就不再複製
+    candidates: tuple = ()  # 其他大小與時間也相同的檔案：上面那一份內容不同時再核對這些
 
 
 MTIME_TOLERANCE_NS = 2_000_000_000  # FAT／exFAT 的修改時間只精確到 2 秒
 
 
-def _match_existing(files, folder: Path, fingerprints: dict | None) -> dict[Path, Path]:
+MAX_CANDIDATES = 20  # 同大小、同時間的檔案很多時，每個原檔最多核對幾份
+
+
+def _match_existing(files, folder: Path, fingerprints: dict | None) -> tuple[dict[Path, Path], dict[Path, tuple]]:
     """以前整理過的檔案：目的資料夾裡有大小與修改時間都相同、副檔名也相同的檔案（複製時會保留修改時間）。
 
-    回傳 {原檔: 既有的複本}。每一份既有的複本只對應一個原檔，所以兩個內容相同的原檔不會共用同一份複本。
-    這裡只是「候選」：真正不複製之前，execute 會逐位元組比對，不同就照常複製。
+    回傳 ({原檔: 最可能的既有複本}, {原檔: 其他也可能的複本})。最可能的那一份只對應一個原檔。
+    這裡只是「候選」：真正不複製之前，execute 會逐位元組比對，不同就照常複製；同一份複本也不會算給兩個原檔。
     """
-    by_size: dict[int, list[tuple[int, Path]]] = {}
+    groups: dict[tuple[int, str], list[tuple[int, str, Path]]] = {}
     try:
         with os.scandir(folder) as entries:
             for entry in entries:
                 try:
                     if entry.is_file(follow_symlinks=False):
                         st = entry.stat(follow_symlinks=False)
-                        by_size.setdefault(st.st_size, []).append((st.st_mtime_ns, Path(entry.path)))
+                        ext = os.path.splitext(entry.name)[1].lower()
+                        groups.setdefault((st.st_size, ext), []).append((st.st_mtime_ns, entry.name, Path(entry.path)))
                 except OSError:
                     continue
     except OSError:  # 資料夾還不存在（第一次整理）或讀不到
-        return {}
-    if not by_size:
-        return {}
-    for candidates in by_size.values():
-        candidates.sort(key=lambda c: c[1].name)
-    matched: dict[Path, Path] = {}
-    # 檔名相同的先配對：來源裡有兩個內容相同的檔案時，已有的那一份要算在同名的那個頭上
-    names = {c[1].name.casefold() for candidates in by_size.values() for c in candidates}
-    for src, _category, _date in sorted(files, key=lambda f: f[0].name.casefold() not in names):
+        return {}, {}
+    if not groups:
+        return {}, {}
+    by_name = {}
+    for key, group in groups.items():
+        group.sort(key=lambda c: c[:2])
+        for c in group:
+            by_name[key, c[1].casefold()] = c
+    free = {key: list(group) for key, group in groups.items()}
+    wanted = []
+    for src, _category, _date in files:
         known = (fingerprints or {}).get(os.path.normcase(str(src)))
         if known is None:
             try:
                 known = _fingerprint(src)
             except OSError:
                 continue
-        candidates = by_size.get(known[0], [])
-        usable = [c for c in candidates if abs(c[0] - known[1]) <= MTIME_TOLERANCE_NS
-                  and c[1].suffix.lower() == src.suffix.lower()]
-        if usable:
-            best = min(usable, key=lambda c: (c[1].name.casefold() != src.name.casefold(), abs(c[0] - known[1])))
-            candidates.remove(best)
-            matched[src] = best[1]
-    return matched
+        key = (known[0], src.suffix.lower())
+        if key in groups:
+            same_name = by_name.get((key, src.name.casefold()))
+            wanted.append((same_name is None or abs(same_name[0] - known[1]) > MTIME_TOLERANCE_NS, src, key, known[1]))
+
+    def near(group: list, mtime: int) -> list:
+        """修改時間相同（在容許範圍內）的，最接近的在前面，最多 MAX_CANDIDATES 個。"""
+        lo = bisect.bisect_left(group, mtime - MTIME_TOLERANCE_NS, key=lambda c: c[0])
+        hi = bisect.bisect_right(group, mtime + MTIME_TOLERANCE_NS, key=lambda c: c[0])
+        middle = bisect.bisect_left(group, mtime, key=lambda c: c[0])
+        lo, hi = max(lo, middle - MAX_CANDIDATES), min(hi, middle + MAX_CANDIDATES)
+        return sorted(group[lo:hi], key=lambda c: abs(c[0] - mtime))[:MAX_CANDIDATES]
+
+    matched: dict[Path, Path] = {}
+    others: dict[Path, tuple] = {}
+    # 檔名相同的先配對：來源裡有兩個內容相同的檔案時，已有的那一份要算在同名的那個頭上
+    for different_name, src, key, mtime in sorted(wanted, key=lambda w: w[0]):
+        best = None
+        if not different_name:
+            c = by_name[key, src.name.casefold()]
+            best = c if c in free[key] else None
+        if best is None:
+            best = next(iter(near(free[key], mtime)), None)
+        if best is not None:
+            free[key].remove(best)
+            matched[src] = best[2]
+        rest = tuple(c[2] for c in near(groups[key], mtime) if c is not best)
+        if rest:
+            others[src] = rest
+    return matched, others
 
 
 def plan_operations(
@@ -202,7 +233,7 @@ def plan_operations(
         counters: dict[str, int] = {}
         width = max(3, len(str(len(files))))
         limit = len(used) + len(files) + 10
-        existing = _match_existing(files, folder, fingerprints)
+        existing, others = _match_existing(files, folder, fingerprints)
         # 已經有複本的排最後：它們多半用不到新檔名，不要讓新檔案的編號中間跳號
         files.sort(key=lambda f: (f[0] in existing, f[2], str(f[0]).lower()))
         for src, category, date in files:
@@ -229,7 +260,7 @@ def plan_operations(
                     candidate = f"{src.stem} ({n}){src.suffix}"
                     n += 1
             used.add(candidate.casefold())
-            ops.append(PlannedOp(src, folder / candidate, category, existing.get(src)))
+            ops.append(PlannedOp(src, folder / candidate, category, existing.get(src), others.get(src, ())))
     return ops
 
 
@@ -357,6 +388,7 @@ class ExecuteResult:
     done_sources: list[Path] = field(default_factory=list)  # 成功處理的原始檔案
     stopped: bool = False  # 使用者要求停止（已完成的部分會保留在紀錄中）
     created: list[Path] = field(default_factory=list)  # 這次建立的複本
+    matched: list[Path] = field(default_factory=list)  # already 的原檔各自對應到的既有複本
     already: list[Path] = field(default_factory=list)  # 目的資料夾裡已經有相同內容的複本，所以沒有再複製的原檔
 
 
@@ -435,7 +467,10 @@ class _LogWriter:
         try:
             view = memoryview(data)
             while view:
-                view = view[self._f.write(view):]
+                written = self._f.write(view)
+                if not written:
+                    raise OSError(errno.ENOSPC, "寫不進去")
+                view = view[written:]
             if sync:
                 os.fsync(self._f.fileno())
         except OSError:
@@ -452,15 +487,34 @@ class _LogWriter:
             pass
 
 
-def _drop_partial_tail(handle) -> None:
-    """接著寫之前，把檔尾沒寫完的那一列（沒有換行結尾）去掉。"""
+def _drop_partial_tail(handle, source_root: str, output_root: str) -> None:
+    """接著寫之前，把檔尾沒寫完的那一列（沒有換行結尾）去掉；其實是完整的一列、只少了換行的話就補上換行。"""
     size = handle.seek(0, os.SEEK_END)
     if not size:
         return
     handle.seek(0)
     data = handle.read()
-    if not data.endswith(b"\n"):
-        handle.truncate(data.rfind(b"\n") + 1)
+    if data.endswith(b"\n"):
+        return
+    start = data.rfind(b"\n") + 1
+    try:
+        row = next(csv.reader([data[start:].decode("utf-8", "surrogatepass")]), [])
+    except (UnicodeDecodeError, csv.Error):
+        row = []
+    if start and len(row) == len(LOG_FIELDS) and row[-2:] == [source_root, output_root]:
+        handle.write(b"\r\n")
+    else:
+        handle.truncate(start)
+
+
+def _is_our_encoding(path: Path) -> bool:
+    """紀錄檔還是 UTF-8（沒有被 Excel 另存成別的編碼）→ 可以接著寫。"""
+    data = path.read_bytes()
+    try:
+        data[:data.rfind(b"\n") + 1].decode("utf-8", "surrogatepass")
+        return True
+    except UnicodeDecodeError:
+        return False
 
 
 def _canonical(path: Path) -> str:
@@ -497,10 +551,14 @@ def execute(
             output_dir = ops[0].dst.parent.parent
     source_root = _canonical(source_dir) if source_dir is not None else ""
     output_root = _canonical(output_dir) if output_dir is not None else ""
+    warnings: list[str] = []
+    if append_to is not None and not _is_our_encoding(Path(append_to)):
+        warnings.append(f"原本的整理紀錄（{Path(append_to).name}）被其他程式改存成別的編碼，不能接著寫，所以另開一份")
+        append_to = None
     if append_to is not None:
         log_path = Path(append_to)
         f = open(log_path, "r+b", buffering=0)
-        _drop_partial_tail(f)
+        _drop_partial_tail(f, source_root, output_root)
     else:
         log_path, f = _open_new_log(Path(log_dir))
     errors: list[tuple[Path, str]] = []
@@ -510,6 +568,10 @@ def execute(
     done_sources: list[Path] = []
     already: list[Path] = []
     created: list[Path] = []
+    matched: list[Path] = []
+    used: set[Path] = set()
+    # 看起來整理過的先核對，沒配到但可能相同的最後才看：內容相同的檔案有好幾個時，已有的複本才會算在對的那個頭上
+    ops = sorted(ops, key=lambda op: 1 if op.existing is not None else 2 if op.candidates else 0)
     _remove_stale_partials({op.dst.parent for op in ops})
     log = _LogWriter(log_path, f)
     try:
@@ -525,7 +587,10 @@ def execute(
                 stopped = True
                 break
             try:
-                if op.existing is not None and _already_copied(op.src, op.existing):
+                found = _find_copy(op, used)
+                if found is not None:
+                    used.add(found)
+                    matched.append(found)
                     already.append(op.src)  # 逐位元組相同：不再產生第二份，也不寫進這次的紀錄（那一份不是這次建立的）
                     if on_progress:
                         on_progress(i, len(ops))
@@ -542,9 +607,13 @@ def execute(
                              datetime.now().isoformat(timespec="seconds"), op.dst.stat().st_size,
                              source_root, output_root])
                 except OSError as exc:
-                    # 原檔沒動，只是多了一份沒被記錄的複本（不會遺失資料）；為免之後的複本都無法復原，停止整理
-                    errors.append((op.src, f"已複製到 {op.dst}，但紀錄檔寫入失敗，已停止整理"
-                                           f"（這一份複本需要手動刪除，原檔不受影響）：{exc}"))
+                    # 沒有紀錄的複本之後移除不了，也分不出是哪一次建立的：收回剛建立的這一份（原檔沒動），停止整理
+                    if _withdraw_copy(op.src, op.dst):
+                        errors.append((op.src, f"紀錄檔寫入失敗，已停止整理（剛複製的這一份已經收回，原檔不受影響）：{exc}"))
+                    else:
+                        created.append(op.dst)  # 收不回來：重試時不能把它當成「以前整理過」
+                        errors.append((op.src, f"已複製到 {op.dst}，但紀錄檔寫入失敗，已停止整理"
+                                               f"（這一份複本需要手動刪除，原檔不受影響）：{exc}"))
                     aborted = True
                     break
                 done += 1
@@ -557,7 +626,30 @@ def execute(
     if done == 0 and append_to is None:
         log_path.unlink(missing_ok=True)
         log_path = None
-    return ExecuteResult(done, errors, log_path, [], aborted, done_sources, stopped, created, already)
+    return ExecuteResult(done, errors, log_path, warnings, aborted, done_sources, stopped, created, matched, already)
+
+
+def _find_copy(op: PlannedOp, used: set[Path]) -> Path | None:
+    """目的資料夾裡這個原檔的複本（逐位元組確認過，而且還沒算給別的原檔）；沒有回傳 None。"""
+    for path in ((op.existing,) if op.existing is not None else ()) + op.candidates:
+        if path not in used and _already_copied(op.src, path):
+            return path
+    return None
+
+
+def _withdraw_copy(src: Path, dst: Path) -> bool:
+    """刪掉剛剛才建立的複本。先確認內容還是跟原檔完全相同（原檔也還在），否則不動它。"""
+    try:
+        if not _same_content(src, dst):
+            return False
+        try:
+            os.unlink(dst)
+        except PermissionError:  # 原檔是唯讀的，複本也會是
+            os.chmod(dst, stat.S_IWRITE)
+            os.unlink(dst)
+        return True
+    except OSError:
+        return False
 
 
 def _already_copied(src: Path, existing: Path) -> bool:
@@ -579,11 +671,11 @@ def _decode_bytes(raw: bytes) -> str:
     """把紀錄檔的位元組轉成文字。寫入中斷可能切在一個中文字中間：只丟掉檔尾那個不完整的字。"""
     body = raw[len(codecs.BOM_UTF8):] if raw.startswith(codecs.BOM_UTF8) else raw
     try:
-        return body.decode("utf-8")
+        return body.decode("utf-8", "surrogatepass")  # 檔名可能有殘缺的字元（只有一半的表情符號），寫入時也照樣寫
     except UnicodeDecodeError as exc:
         if exc.reason == "unexpected end of data" and exc.end == len(body):
             try:
-                return body[:exc.start].decode("utf-8")
+                return body[:exc.start].decode("utf-8", "surrogatepass")
             except UnicodeDecodeError:
                 pass
     for encoding in ("cp950", "mbcs"):  # 被 Excel 另存成 Big5 等編碼

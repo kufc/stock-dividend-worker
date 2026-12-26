@@ -430,6 +430,9 @@ class LoadedMedia:
     incomplete: bool = False  # 檔案看起來沒傳完（缺結尾）：讀得出來的部分照常辨識，但要請使用者看一下
 
 
+PNG_END = b"IEND\xaeB`\x82"  # 最後一個區塊的名稱加上固定的檢查碼；只找 IEND 四個字會被說明文字或壓縮資料裡碰巧的內容騙過
+
+
 def looks_incomplete(path: Path) -> bool:
     """JPEG／PNG 的檔尾標記不見了 → 檔案多半是傳到一半、複製中斷。
 
@@ -447,7 +450,7 @@ def looks_incomplete(path: Path) -> bool:
         with open(path, "rb") as f:
             f.seek(0, os.SEEK_END)
             size = f.tell()
-            marker, start = (b"IEND", 0) if ext == ".png" else (b"\xff\xd9", _jpeg_scan_start(f, size))
+            marker, start = (PNG_END, 0) if ext == ".png" else (b"\xff\xd9", _jpeg_scan_start(f, size))
             if start is None:
                 return False
             f.seek(max(start, size - 65536))
@@ -458,7 +461,7 @@ def looks_incomplete(path: Path) -> bool:
             while block := f.read(1 << 20):
                 if marker in previous + block:
                     return False
-                previous = block[-3:]
+                previous = block[-(len(marker) - 1):]
     except OSError:
         return False
     return True
@@ -473,8 +476,14 @@ def _jpeg_scan_start(f, size: int) -> int | None:
     while position + 4 <= size:
         f.seek(position)
         head = f.read(4)
-        if head[0] != 0xFF:
-            return None  # 標頭格式跟預期不同：不判斷
+        if head[0] != 0xFF:  # 區塊之間夾了多餘的資料（不標準，但看圖程式都會略過）：往後找下一個標記
+            f.seek(position)
+            skip = f.read(1 << 16).find(b"\xff")
+            position += skip if skip >= 0 else 1 << 16
+            continue
+        if head[1] == 0x00:  # 多餘的資料裡碰巧有 FF：不是標記
+            position += 2
+            continue
         if head[1] == 0xFF:  # 填充位元組
             position += 1
             continue

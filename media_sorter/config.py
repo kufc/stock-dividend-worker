@@ -179,10 +179,10 @@ def _read_json(path: Path):
     把壞的那份改名留在旁邊（內容不丟），這次用預設值，並記下來讓介面告訴使用者。"""
     try:
         with open(path, encoding="utf-8") as f:
-            return json.load(f)
+            return _clean_text(json.load(f))
     except FileNotFoundError:
         return None
-    except (ValueError, OSError) as exc:  # ValueError 含 JSON 格式錯誤與編碼錯誤
+    except (ValueError, OSError, RecursionError) as exc:  # ValueError 含 JSON 格式錯誤與編碼錯誤
         aside = None
         try:
             from datetime import datetime
@@ -195,6 +195,17 @@ def _read_json(path: Path):
             f"「{path.name}」讀不出來（{type(exc).__name__}），這次改用預設值。"
             + (f"原本的檔案已改名保留：{aside}" if aside else "原本的檔案還在原位，請檢查它是否被其他程式使用。"))
         return None
+
+
+def _clean_text(value):
+    """把文字裡殘缺的字元（只有一半的表情符號）換成「�」：這種字存不進檔案，也顯示不出來，會讓程式開不起來。"""
+    if isinstance(value, str):
+        return value.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+    if isinstance(value, list):
+        return [_clean_text(v) for v in value]
+    if isinstance(value, dict):
+        return {_clean_text(k): _clean_text(v) for k, v in value.items()}
+    return value
 
 
 def _write_json(path: Path, data) -> None:
@@ -215,12 +226,19 @@ def load_categories(path: Path = CATEGORIES_FILE) -> list[Category]:
     if not isinstance(data, dict) or not isinstance(data.get("categories"), list) or not data["categories"]:
         return defaults
     categories = []
+    seen: dict[str, Category] = {}
     for entry in data["categories"]:
         if not isinstance(entry, dict):
             continue
         name = " ".join(str(entry.get("name", "")).split())  # 名稱中的換行、定位字元一律換成空白
-        if name:
-            categories.append(Category(name, upgrade_prompts(name, _prompt_list(entry.get("prompts")))))
+        if not name:
+            continue
+        prompts = upgrade_prompts(name, _prompt_list(entry.get("prompts")))
+        if name in seen:  # 同名的分類（手動改過、兩份清單貼在一起）：合併成一個，補充說明都留著
+            seen[name].prompts.extend(p for p in prompts if p not in seen[name].prompts)
+            continue
+        seen[name] = Category(name, prompts)
+        categories.append(seen[name])
     return categories or defaults
 
 
@@ -247,7 +265,7 @@ def _clamped_int(value, low: int, high: int, default: int) -> int:
 def _clamped_float(value, low: float, high: float, default: float) -> float:
     try:
         return max(low, min(high, float(value)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 

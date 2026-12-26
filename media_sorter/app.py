@@ -142,7 +142,8 @@ class RunInfo:
     done: int = 0
     already: int = 0  # 目的資料夾裡已經有相同的複本，沒有再複製的
     done_sources: set = field(default_factory=set)
-    created: set = field(default_factory=set)  # 這次整理建立的複本
+    taken: set = field(default_factory=set)  # 這次整理建立的、或已經算給某個原檔的複本：重試時不能再算給別的原檔
+    earlier: list = field(default_factory=list)  # 中途改過輸出資料夾：之前那幾份的說明
     failures: dict = field(default_factory=dict)  # 原檔路徑 → (Path, 說明)
     warnings: list = field(default_factory=list)
     log_path: Path | None = None
@@ -279,7 +280,8 @@ class App:
         self._last_default_output = ""
         self._progress = (0, 0)
         self._candidate_names: list[str] = []
-        self._running_renames: dict[str, str] = {}  # 辨識進行中改過的分類名稱：{開始時的名稱: 現在的名稱}
+        self._unsaved: dict[int, Item] = {}  # 決定存不進工作資料庫的檔案（磁碟滿了⋯），稍後再試
+        self._unsaved_job = None
 
         self.theme = setup_theme(root)
         self.px = self.theme.px
@@ -610,10 +612,36 @@ class App:
             return
         try:
             self.store.save_decision(item.path, item.status, item.chosen, item.fingerprint)
+            self._unsaved.pop(item.uid, None)
         except Exception:  # noqa: BLE001 - 存不進去不能讓介面的操作失敗
+            self._unsaved[item.uid] = item
+            if self._unsaved_job is None:
+                self._unsaved_job = self.root.after(500, self._warn_unsaved)
             if not getattr(self, "_decision_save_failed", False):
                 self._decision_save_failed = True
                 self.log_error("無法保存你的修改到工作資料庫（之後的修改也可能沒有保存）：\n" + traceback.format_exc())
+
+    def _save_unsaved_decisions(self) -> None:
+        """剛才存不進去的決定再試一次（使用者可能已經清出空間）。"""
+        for uid, item in list(self._unsaved.items()):
+            try:
+                self.store.save_decision(item.path, item.status, item.chosen, item.fingerprint)
+            except Exception:  # noqa: BLE001 - 還是不行：留著下次再試
+                return
+            self._unsaved.pop(uid, None)
+
+    def _warn_unsaved(self) -> None:
+        """你改的分類沒存到磁碟：再試一次，還是不行就說清楚（只跳一次視窗），之後每 10 秒默默再試。"""
+        self._unsaved_job = None
+        self._save_unsaved_decisions()
+        if not self._unsaved:
+            self._unsaved_warned = False
+            return
+        self._unsaved_job = self.root.after(10_000, self._warn_unsaved)
+        if not getattr(self, "_unsaved_warned", False):
+            self._unsaved_warned = True
+            messagebox.showwarning(APP_NAME, f"你剛才改的分類有 {len(self._unsaved)} 個沒能存到磁碟（磁碟可能滿了）。"
+                                             "這次整理不受影響，但關閉程式後就會遺失。請清出一些空間，程式會自動再存一次。")
 
     # ------------------------------------------------------------------ 從你的修正學習（同一批檔案內）
     def _schedule_learning(self) -> None:
@@ -1307,15 +1335,11 @@ class App:
         （包含其他資料夾裡以前指定過、存在工作資料庫的）。"""
         if renames:
             self._rename_saved_decisions(renames)
-            if self.analysis_running():  # 還沒辨識到的檔案，之後會帶著舊名稱回來（見 _handle_message）
-                pending = self._running_renames
-                chained = {old: renames.get(new, new) for old, new in pending.items()}
-                self._running_renames = {**{o: n for o, n in renames.items() if o not in pending.values()}, **chained}
             for item in self.items:
                 if item.status == CONFIRMED and item.chosen in renames:
                     item.chosen = renames[item.chosen]
         self.categories = categories
-        save_categories(categories)
+        self._save_file(save_categories, categories, "分類清單")
         self.refresh_category_buttons()
         reverted = 0
         if self.analysis_running():
@@ -1343,6 +1367,16 @@ class App:
             self.store.rename_decisions(renames)
         except Exception:  # noqa: BLE001 - 存不進去不能讓改名失敗
             self.log_error("無法更新保存的分類名稱：\n" + traceback.format_exc())
+            messagebox.showwarning(APP_NAME, "分類改名了，但以前在其他資料夾指定過的分類沒能一起改名（存不進磁碟）。"
+                                             "請檢查磁碟空間；那些檔案下次會照 AI 的建議顯示，需要重新指定。")
+
+    def _save_file(self, save, data, what: str) -> None:
+        """寫設定檔。寫不進去（磁碟滿了）不能讓操作做到一半就中斷：這次照用，但要告訴使用者沒存到。"""
+        try:
+            save(data)
+        except OSError:
+            self.log_error(f"無法儲存{what}：\n" + traceback.format_exc())
+            messagebox.showwarning(APP_NAME, f"{what}沒能存到磁碟，這次可以照常使用，但關閉程式後會變回原本的。請檢查磁碟空間。")
 
     def refresh_category_buttons(self) -> None:
         names = [c.name for c in self.categories]
@@ -1584,7 +1618,8 @@ class App:
             skip_cloud = not answer
         self.settings["last_folder"] = str(folder)
         self.settings["include_subfolders"] = self.subfolders_var.get()
-        save_settings(self.settings)
+        self._save_file(save_settings, self.settings, "設定")
+        self._save_unsaved_decisions()
         self.session_source = folder
         self.run_info = None
         self.plan = None
@@ -1604,7 +1639,6 @@ class App:
         self._run_id += 1
         self._analysis_active = True
         self.needs_rescore = False
-        self._running_renames = {}
         self._auto_switch = False
         self._progress = (0, 0)
         self._eta_start = None
@@ -1619,13 +1653,14 @@ class App:
         self.worker = threading.Thread(
             target=self._analysis_worker,
             args=(self._run_id, self.stop_event, folder, self.subfolders_var.get(), self.output_dir(),
-                  list(self.categories), dict(self.settings), skip_cloud),
+                  list(self.categories), dict(self.settings), skip_cloud,
+                  self.store.rename_epoch if self.store is not None else None),
             daemon=True,
         )
         self.worker.start()
 
     def _analysis_worker(self, run_id: int, stop_event: threading.Event, folder: Path, recursive: bool,
-                         output: Path, categories, settings, skip_cloud: bool = False) -> None:
+                         output: Path, categories, settings, skip_cloud: bool = False, names_epoch: int | None = None) -> None:
         def post(msg: tuple) -> None:
             self.queue.put((msg[0], run_id, *msg[1:]))
 
@@ -1658,16 +1693,18 @@ class App:
                 on_progress=lambda done, total: post(("progress", done, total)),
                 stop_event=stop_event,
                 store=self.store,
+                names_epoch=names_epoch,
             )
             reused = sum(1 for item in results if item.cached)
             note = f"其中 {reused:,} 個沿用上次保存的結果，沒有重算。" if reused else ""
             problem = getattr(self.store, "write_problem", "") if self.store is not None else ""
             if problem:
                 self.log_error(f"辨識結果沒有全部存進工作資料庫：{problem}")
-                note += "（有些結果沒能存到磁碟，下次要重新辨識；請檢查磁碟空間。）"
+                unsaved = "（有些結果沒能存到磁碟，下次要重新辨識；請檢查磁碟空間。）"
+                note += unsaved
             if stop_event.is_set():
                 post(("done", "已停止。已辨識的檔案可以先檢查與整理；結果已保存，下次會從這裡接續。" if self.store and not problem
-                      else "已停止。已辨識的檔案可以先檢查與整理。"))
+                      else "已停止。已辨識的檔案可以先檢查與整理。" + (unsaved if problem else "")))
             else:
                 post(("done", f"辨識完成！共 {len(paths)} 個檔案，使用：{device}。{note}請檢查分類。"))
         except netpolicy.ModelNotReady as exc:  # 離線模式下模型不能用：不連網，交給使用者決定
@@ -1845,8 +1882,10 @@ class App:
         elif kind == "item":
             index, result = args
             item = self.items[index]
-            if result.chosen in self._running_renames:
-                result.chosen = self._running_renames[result.chosen]
+            if result.decision_epoch is not None and self.store is not None:
+                result.chosen = self.store.renamed(result.chosen, result.decision_epoch)  # 讀到之後又改過名
+                if result.status == CONFIRMED and result.chosen not in {c.name for c in self.categories}:
+                    result.status, result.chosen = PENDING, None  # 辨識途中那個分類被刪掉了
             item.merge_analysis(result)  # 保留使用者在辨識完成前就做的確認／略過
             self.preview_cache.pop(item.uid, None)
             self.update_row(index)
@@ -2026,7 +2065,7 @@ class App:
         ai = n - plan.manual_count - plan.unsorted_count
         p.summary_var.set(f"會複製 {n:,} 個檔案到分類資料夾：AI 分好的 {ai:,} 個、你指定的 {plan.manual_count:,} 個"
                           + (f"、AI 沒把握而放到「{UNSORTED_NAME}」的 {plan.unsorted_count:,} 個" if plan.unsorted_count else "")
-                          + "。" + (f"另外 {already:,} 個以前已經整理過，核對內容相同後不會再複製一份。" if already else ""))
+                          + "。" + (f"另外 {already:,} 個看起來以前已經整理過：開始後會逐一核對內容，相同的不再複製，不同的才複製。" if already else ""))
         unanalyzed = sum(1 for it in self.items if it.status == PENDING and not it.analyzed)
         mode = self.low_mode_var.get()
         left = [text for text in (f"已略過 {c[SKIPPED]} 個" if c[SKIPPED] else "",
@@ -2050,7 +2089,7 @@ class App:
         p.tree.delete(*p.tree.get_children())
         for op in plan.ops[:MAX_PLAN_ROWS]:
             target = (f"{op.dst.parent.name}\\{op.dst.name}" if op.existing is None
-                      else f"（已經有了，不再複製）{op.existing.parent.name}\\{op.existing.name}")
+                      else f"（已經有了，內容相同就不再複製）{op.existing.parent.name}\\{op.existing.name}")
             p.tree.insert("", "end", values=(op.src.name, target))
         p.tree_note_var.set(f"只顯示前 {MAX_PLAN_ROWS} 個，共 {total} 個。" if total > MAX_PLAN_ROWS else "")
 
@@ -2131,6 +2170,8 @@ class App:
         if ops:
             append = info.log_path if info.log_path is not None and info.log_path.exists() else None
             self._begin_copy(ops, append)
+        else:
+            self.render_done()  # 剩下的都被你略過了：沒有要重試的
 
     def _current_ops_for(self, remaining: list[PlannedOp]) -> list[PlannedOp]:
         """重試時用「現在」的分類重新決定目的地：失敗之後回去改過分類、略過的檔案，不能照舊的計畫複製。
@@ -2141,23 +2182,27 @@ class App:
         if plan.problem and moved:  # 新選的輸出資料夾不能用：回第 3 步說明原因，不能默默複製到舊的地方
             self.show_step(3)
             return []
-        if plan.problem or not plan.ops:
-            return remaining if plan.problem else []
+        if plan.problem:
+            return remaining
         ops = [op for op in plan.ops if os.path.normcase(str(op.src)) in wanted]
         info = self.run_info
         if info is not None:
             # 這次整理剛建立的複本屬於別的原檔（來源裡有內容相同的檔案時），不能拿來當作「已經整理過」
-            ops = [replace(op, existing=None) if op.existing in info.created else op for op in ops]
+            ops = [replace(op, existing=None if op.existing in info.taken else op.existing,
+                           candidates=tuple(c for c in op.candidates if c not in info.taken)) for op in ops]
             if moved and ops:
                 # 一份整理紀錄只對應一個輸出資料夾（移除複本、處理原檔都靠它判斷範圍），所以改過之後要另開一份
-                self.run_info = RunInfo(ops, plan.source, plan.output, created=set(info.created))
+                self.run_info = RunInfo(ops, plan.source, plan.output, taken=set(info.taken),
+                                        earlier=list(info.earlier))
                 if info.done:
-                    self.run_info.warnings.append(
+                    self.run_info.earlier.append(
                         f"輸出資料夾改過了，所以這次另開一份整理紀錄。之前已複製的 {info.done} 個在 {info.output}，"
                         "要處理那些檔案請到「整理紀錄」選之前那一份")
                 return ops
             keep = [op for op in info.ops if str(op.src) in info.done_sources]
             info.ops = keep + ops  # 「完成」頁與之後的重試都以新的計畫為準
+            left = {str(op.src) for op in ops}
+            info.failures = {key: value for key, value in info.failures.items() if key in left}  # 後來略過的不算失敗
         return ops
 
     def _begin_copy(self, ops: list[PlannedOp], append_to: Path | None) -> None:
@@ -2194,7 +2239,7 @@ class App:
         info.done += result.done
         info.already += len(result.already)
         info.done_sources |= done
-        info.created |= set(result.created)
+        info.taken |= {*result.created, *result.matched}
         for src, message in result.errors:
             info.failures[str(src)] = (src, message)
         for key in done:
@@ -2212,51 +2257,66 @@ class App:
         self.show_step(4)
 
     # ------------------------------------------------------------------ 步驟 4：完成
+    @staticmethod
+    def _continue_text(unattempted: int, unchecked: int) -> str:
+        return f"繼續複製剩下的 {unattempted} 個" if unattempted else f"繼續核對剩下的 {unchecked} 個"
+
     def render_done(self) -> None:
         info = self.run_info
         p = self.page4
         if info is None:
             return
-        total = len(info.ops)
         failed = len(info.failures)
-        remaining = len(info.remaining_ops())
-        unattempted = max(0, remaining - failed)
+        waiting = [op for op in info.remaining_ops() if str(op.src) not in info.failures]
+        unchecked = sum(op.existing is not None for op in waiting)  # 看起來以前整理過、還沒核對的：多半不用複製
+        unattempted = len(waiting) - unchecked
+        total = info.done + failed + unattempted  # 要複製的總數（不含以前整理過的）
+        remaining = failed + len(waiting)
         if info.aborted:
             p.set_banner("danger", "整理中途停止",
                          f"紀錄檔無法寫入，為了安全已停止。已複製 {info.done} 個檔案；原檔都還在原位。")
-        elif not failed and not unattempted and not info.done:
+        elif not failed and not waiting and not info.done and not info.already:
+            p.set_banner("ok", "沒有要複製的檔案", "剩下的檔案都被略過了，原檔都還在原位。")
+        elif not failed and not waiting and not info.done:
             p.set_banner("ok", f"沒有需要複製的檔案：{info.already} 個以前都整理過了",
                          f"已逐一核對，分類資料夾裡的複本跟原檔完全相同：{info.output}")
-        elif not failed and not unattempted:
+        elif not failed and not waiting:
             p.set_banner("ok", f"完成：已複製 {info.done} 個檔案",
                          f"原檔都還在原位，複本放在分類資料夾裡：{info.output}")
         elif info.stopped and not failed:
+            button = self._continue_text(unattempted, unchecked)
             p.set_banner("warn", f"已停止：已複製 {info.done}／{total} 個",
-                         f"還有 {unattempted} 個還沒複製。可以按「繼續複製剩下的 {unattempted} 個」，已複製好的不會重做。")
+                         (f"還有 {unattempted} 個還沒複製。" if unattempted else "要複製的都複製好了。")
+                         + (f"另有 {unchecked} 個看起來以前整理過，還沒核對。" if unchecked else "")
+                         + f"可以按「{button}」，已複製好的不會重做。")
         else:
             p.set_banner("warn", f"部分完成：已複製 {info.done}／{total} 個，{failed} 個失敗",
                          "失敗的檔案都沒有被更動。處理原因之後可以按「重試」，已複製好的不會重做。")
         lines = [f"複製成功：{info.done} 個"]
         if info.already:
             lines.append(f"以前已經整理過、內容相同，沒有再複製：{info.already} 個"
-                         "（要處理那些檔案的原檔或複本，請用「整理紀錄」裡當時那一份）")
+                         "（要處理那些檔案，請到「整理紀錄」找當時那一份；找不到的話本程式無法處理，需要自己移除）")
         if failed:
             lines.append(f"失敗：{failed} 個")
         if unattempted:
             lines.append(f"還沒複製：{unattempted} 個")
+        if unchecked:
+            lines.append(f"看起來以前整理過、還沒核對：{unchecked} 個")
         lines.append(f"輸出位置：{info.output}")
         if info.log_path is not None:
             lines.append(f"整理紀錄：{info.log_path.name}（之後可用來移除複本或處理原檔）")
+        lines += [f"注意：{text}" for text in info.earlier]
         if info.warnings:
             lines.append("注意：" + "；".join(info.warnings[:8]))
         p.result_var.set("\n".join(lines))
 
         p.fail_tree.delete(*p.fail_tree.get_children())
-        if failed or unattempted:
+        if failed or waiting:
             for i, (src, message) in enumerate(info.failures.values()):
                 p.fail_tree.insert("", "end", iid=str(i), values=(src.name, message.split("（詳細：")[0]))
             p.fail_hint_var.set("選一列可以查看技術細節（回報問題時才需要）。" if failed else "")
-            p.retry_btn.configure(text=f"重試失敗的 {remaining} 個" if failed else f"繼續複製剩下的 {remaining} 個")
+            p.retry_btn.configure(text=f"重試失敗的 {remaining} 個" if failed
+                                  else self._continue_text(unattempted, unchecked))
             p.retry_btn.state(["disabled"] if self.organizing else ["!disabled"])
             p.fail_card.pack(fill="x", pady=(0, self.px(12)), after=p.result)
         else:
@@ -2501,7 +2561,7 @@ class App:
                     os.replace(log, log.with_name("error.log.1"))
             except OSError:
                 pass
-            with open(log, "a", encoding="utf-8") as f:
+            with open(log, "a", encoding="utf-8", errors="backslashreplace") as f:
                 f.write(f"\n[{datetime.now():%Y-%m-%d %H:%M:%S}]\n{text}\n")
         except OSError:
             pass
@@ -2530,6 +2590,7 @@ class App:
             worker = getattr(self, "worker", None)
             if worker is not None and worker.is_alive():
                 worker.join(timeout=2)  # 讓辨識中的那一批寫完再關資料庫（最多等 2 秒，不讓視窗卡著關不掉）
+            self._save_unsaved_decisions()
             self.store.close()
         try:
             for job in self.root.tk.splitlist(self.root.tk.call("after", "info")):

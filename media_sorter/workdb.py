@@ -67,7 +67,12 @@ CREATE TABLE IF NOT EXISTS decisions (
 
 
 def path_key(path: Path) -> str:
-    return os.path.normcase(os.path.abspath(str(path)))
+    return _storable(os.path.normcase(os.path.abspath(str(path))))
+
+
+def _storable(text: str) -> str:
+    """SQLite 存不進殘缺的字元（只有一半的表情符號）：換成跳脫寫法，這種檔名的檔案一樣能保存結果。"""
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def file_fingerprint(path: Path) -> tuple[int, int] | None:
@@ -108,6 +113,7 @@ class WorkStore:
         self.db_path = self.folder / DB_NAME
         self._lock = threading.RLock()
         self.write_problem = ""  # 這一輪辨識有結果存不進來的原因（磁碟滿了⋯）；空的＝都存好了
+        self._renames: list[dict[str, str]] = []  # 開啟之後改過的分類名稱，依序（見 renamed）
         self.recreated_from: Path | None = None  # 舊資料庫壞掉時，被改名保留的那一份
         self.folder.mkdir(parents=True, exist_ok=True)
         self.thumbs.mkdir(exist_ok=True)
@@ -247,7 +253,7 @@ class WorkStore:
             self._db.execute(
                 "INSERT OR REPLACE INTO files (path_key, path, size, mtime_ns, kind, model_key, video_frames, media_date,"
                 " dim, embedding, frames, thumb, analyzed_at, seen_at, incomplete) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (key, str(path), fingerprint[0], fingerprint[1], kind, model_key, video_frames,
+                (key, _storable(str(path)), fingerprint[0], fingerprint[1], kind, model_key, video_frames,
                  date.isoformat() if date else None, int(embedding.size), embedding.tobytes(), frame_blob, name,
                  now, now, int(bool(incomplete))))
             # 檔案內容換過：舊的決定是針對舊內容做的，不再適用
@@ -288,6 +294,26 @@ class WorkStore:
             self._db.execute(f"UPDATE decisions SET chosen = CASE chosen {cases} ELSE chosen END WHERE chosen IN ({marks})",
                              [text for pair in renames.items() for text in pair] + list(renames))
             self._db.commit()
+            self._renames.append(renames)
+
+    @property
+    def rename_epoch(self) -> int:
+        """到目前為止改過幾次分類名稱。辨識在背景執行時使用者可能改名：記下「讀到決定的當時」，之後才知道要套用哪幾次改名。"""
+        with self._lock:
+            return len(self._renames)
+
+    def renamed(self, name: str | None, since: int, until: int | None = None) -> str | None:
+        """第 since 次改名之後的名稱 name，到第 until 次（預設：現在）叫什麼。"""
+        with self._lock:
+            steps = self._renames[since:until]
+        for renames in steps:
+            name = renames.get(name, name)
+        return name
+
+    def load_decision_at(self, path: Path, fingerprint: tuple[int, int]) -> tuple[tuple[str, str | None] | None, int]:
+        """（決定, 當時的 rename_epoch）；兩者在同一個鎖裡讀，中間不會插進一次改名。"""
+        with self._lock:
+            return self.load_decision(path, fingerprint), len(self._renames)
 
     def load_decision(self, path: Path, fingerprint: tuple[int, int] | None = None) -> tuple[str, str | None] | None:
         fingerprint = fingerprint or file_fingerprint(path)

@@ -21,7 +21,7 @@ from PIL import Image
 
 from .classifier import combine_frames, score, score_frames
 from .config import Category
-from .media import ANALYSIS_SIZE, THUMB_SIZE, load_media, media_kind
+from .media import ANALYSIS_SIZE, THUMB_SIZE, load_media, looks_incomplete, media_kind
 from .vocabulary import VOCABULARY
 
 PENDING = "pending"      # AI 已判斷，等待使用者確認
@@ -67,6 +67,7 @@ class Item:
     error: str | None = None
     status: str = PENDING
     chosen: str | None = None
+    decision_epoch: int | None = None  # 從工作資料庫讀到 chosen 的當時改過幾次分類名稱（見 WorkStore.renamed）
     uid: int = field(default_factory=lambda: next(_next_uid), compare=False)  # 清單中穩定的識別碼
     _ranking: tuple = field(default=(None, ()), repr=False, compare=False)
 
@@ -289,12 +290,16 @@ def analyze(
     stop_event: threading.Event | None = None,
     workers: int | None = None,
     store=None,
+    names_epoch: int | None = None,
 ) -> list[Item]:
     """store：工作資料庫（workdb.WorkStore）。有給的話：
     - 沒變過的檔案（路徑、大小、修改時間、模型與前處理版本都相同）直接沿用保存的向量，不讀檔也不進模型
     - 每一批算完就寫入並 commit；縮圖存到磁碟，不留在記憶體
     - 上次保存的「你指定的分類／略過」會套回來（分類已經不存在的除外）
+    names_epoch：categories 是在 store 第幾次改名之後的清單（預設：現在）。辨識途中可能又改名，讀到的決定會帶著新名稱
     """
+    from .workdb import file_fingerprint
+
     # 保險：設定檔的值萬一是 0 或負數（例如壞掉的 batch_size=0），批次大小至少是 1，避免辨識迴圈空轉不前進
     batch_size = max(1, int(batch_size))
     video_frames = max(1, int(video_frames))
@@ -307,12 +312,17 @@ def analyze(
     done = 0
     stop_event = stop_event or threading.Event()
     key = model_key(classifier) if store is not None else ""
-    decisions: dict[int, tuple] = {}  # 要重新辨識的檔案（uid）→ 你上次的決定：算完再套回來
+    decisions: dict[int, tuple] = {}  # 要重新辨識的檔案（uid）→（你上次的決定, 當時的改名次數）：算完再套回來
+    if store is not None and names_epoch is None:
+        names_epoch = store.rename_epoch
     if store is not None:
         store.write_problem = ""
 
-    def apply_decision(item: Item, decision) -> None:
-        if decision and item.status == PENDING and (decision[0] == SKIPPED or decision[1] in names):
+    def apply_decision(item: Item, decision, epoch: int) -> None:
+        if not decision or item.status != PENDING:
+            return
+        if decision[0] == SKIPPED or decision[1] in {store.renamed(name, names_epoch, epoch) for name in names}:
+            item.decision_epoch = epoch
             item.chosen = decision[1] if decision[0] == CONFIRMED else None
             item.status = decision[0]
 
@@ -332,32 +342,36 @@ def analyze(
         """沿用保存的辨識結果。回傳 True 表示這個檔案不用重新辨識。"""
         if store is None:
             return False
-        from .workdb import file_fingerprint
-
         item.fingerprint = file_fingerprint(item.path)
-        try:
-            cached = store.lookup(item.path, key, frames_of(item), item.fingerprint) if item.fingerprint else None
-            # 你的決定跟「用哪個模型算的」無關：檔案內容沒變就有效，就算這次要重新辨識
-            decision = store.load_decision(item.path, item.fingerprint) if item.fingerprint else None
-        except Exception:  # noqa: BLE001 - 資料庫讀不出來就當作沒有保存過，照常辨識
+        if item.fingerprint is None:
             return False
+        decision, epoch, cached = None, 0, None
+        try:
+            # 你的決定跟「用哪個模型算的」無關：檔案內容沒變就有效，就算這次要重新辨識。
+            # 跟下面分開讀：沿用結果時會順便寫入「最近用過」，磁碟滿時會失敗，不能連你的決定都讀不到
+            decision, epoch = store.load_decision_at(item.path, item.fingerprint)
+        except Exception as exc:  # noqa: BLE001
+            store.write_problem = store.write_problem or f"{type(exc).__name__}: {exc}"
+        try:
+            cached = store.lookup(item.path, key, frames_of(item), item.fingerprint)
+        except Exception:  # noqa: BLE001 - 資料庫讀不出來就當作沒有保存過，照常辨識
+            pass
         if cached is None:
             if decision:
-                decisions[item.uid] = decision
+                decisions[item.uid] = decision, epoch
             return False
         item.embedding, item.frames, item.date, item.thumb_file = cached.embedding, cached.frames, cached.date, cached.thumb_file
-        item.incomplete = cached.incomplete
+        # 保存的是「不完整」時重看一次（很快，只看標記）：舊版會把手機的動態照片誤判成不完整
+        item.incomplete = cached.incomplete and looks_incomplete(item.path)
         item.cached = True
         _apply_scores(item, class_emb, names, vocab_emb, classifier.logit_scale, other_emb)
-        apply_decision(item, decision)
+        apply_decision(item, decision, epoch)
         return True
 
     def checkpoint(item: Item) -> None:
         """剛算完的檔案寫進工作資料庫；縮圖改放磁碟。"""
         if store is None or item.embedding is None or item.status == ERROR or item.fingerprint is None:
             return
-        from .workdb import file_fingerprint
-
         if file_fingerprint(item.path) != item.fingerprint:
             return  # 辨識途中檔案被改過：這次的結果照用，但不保存（下次會重新辨識）
         try:
@@ -448,7 +462,10 @@ def analyze(
                 start += len(tensors)
                 _apply_scores(item, class_emb, names, vocab_emb, classifier.logit_scale, other_emb)
                 checkpoint(item)
-                apply_decision(item, decisions.pop(item.uid, None))
+                if item.uid in decisions:
+                    decision, epoch = decisions.pop(item.uid)
+                    if file_fingerprint(item.path) == item.fingerprint:  # 辨識途中檔案被換掉：舊的決定不適用
+                        apply_decision(item, decision, epoch)
             commit()  # 這一批的每個檔案都已經落地；之後程式被強制結束也不用重算
             for index, item, _tensors in batch:
                 finish(index, item)

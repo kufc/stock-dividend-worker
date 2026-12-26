@@ -25,7 +25,16 @@ NBSP = "\u00a0"
 
 
 def cjk_wrap(text: str) -> str:
-    return _CJK_SPACE.sub(NBSP, text)
+    return _CJK_SPACE.sub(NBSP, displayable(text))
+
+
+def displayable(text: str) -> str:
+    """檔名裡殘缺的字元（只有一半的表情符號）Tk 的文字變數放不進去，會直接出錯：顯示時換成「�」。"""
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeEncodeError:
+        return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
 
 
 class TextVar(tk.StringVar):

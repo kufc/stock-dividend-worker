@@ -105,7 +105,8 @@ def test_log_write_failure_stops_but_originals_are_safe(tmp_path, monkeypatch):
 
     monkeypatch.setattr(organizer.os, "fsync", broken_fsync)
     _, result = organize(tmp_path, files)
-    assert result.aborted and "手動刪除" in result.errors[0][1]
+    assert result.aborted and "已經收回" in result.errors[0][1]
+    assert not [p for p in (tmp_path / "out").rglob("*") if p.is_file()]  # 沒有紀錄的複本不留下
     assert [f.read_text() for f in files] == ["0", "1", "2"]
 
 

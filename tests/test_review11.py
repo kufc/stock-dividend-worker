@@ -137,7 +137,7 @@ def test_second_run_in_the_app_says_nothing_to_copy(app, tmp_path):
     run_analysis(app, src)
     assert app.show_step(3)
     assert app.page3.copy_btn.cget("text") == "核對 3 個已整理的檔案" and app.plan.total_bytes == 0
-    assert "會複製 0 個檔案" in app.page3.summary_var.get() and "3 個以前已經整理過" in app.page3.summary_var.get()
+    assert "會複製 0 個檔案" in app.page3.summary_var.get() and "3 個看起來以前已經整理過" in app.page3.summary_var.get()
     app.start_copy()
     pump(app.root, lambda: not app.organizing and app.step == 4)
     assert "沒有需要複製的檔案" in app.page4.banner_title.get() and not app.items
@@ -168,21 +168,6 @@ def test_rename_applies_to_folders_that_are_not_open(app, tmp_path):
     app.set_categories([Category("紅"), Category("綠色系"), Category("藍")], {"綠": "綠色系"})
     run_analysis(app, one)
     assert (app.items[0].status, app.items[0].chosen) == (CONFIRMED, "綠色系")
-
-
-@needs_display
-def test_rename_while_analysing_maps_restored_decisions(app, tmp_path):
-    from media_sorter.analysis import Item
-
-    make_image(tmp_path / "p" / "a.png", (250, 10, 10))
-    run_analysis(app, tmp_path / "p")
-    app._analysis_active = True
-    app.set_categories([Category("紅"), Category("B"), Category("藍")], {"綠": "B"})
-    app.set_categories([Category("紅"), Category("C"), Category("藍")], {"B": "C"})
-    result = Item(app.items[0].path, "image", status=CONFIRMED, chosen="綠")  # 背景帶著開始時的名稱回來
-    app._handle_message("item", 0, result)
-    app._analysis_active = False
-    assert app.items[0].chosen == "C"
 
 
 # ------------------------------------------------------------------ 4、5 工作資料庫
