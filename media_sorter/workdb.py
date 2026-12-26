@@ -107,6 +107,7 @@ class WorkStore:
         self.thumbs = self.folder / THUMB_DIR
         self.db_path = self.folder / DB_NAME
         self._lock = threading.RLock()
+        self.write_problem = ""  # 這一輪辨識有結果存不進來的原因（磁碟滿了⋯）；空的＝都存好了
         self.recreated_from: Path | None = None  # 舊資料庫壞掉時，被改名保留的那一份
         self.folder.mkdir(parents=True, exist_ok=True)
         self.thumbs.mkdir(exist_ok=True)
@@ -274,6 +275,18 @@ class WorkStore:
                     return
                 self._db.execute("INSERT OR REPLACE INTO decisions VALUES (?,?,?,?,?,?)",
                                  (key, fingerprint[0], fingerprint[1], status, chosen, _now()))
+            self._db.commit()
+
+    def rename_decisions(self, renames: dict[str, str]) -> None:
+        """分類改名：所有資料夾裡指定過舊名稱的檔案一起改（不只目前開著的清單）。同時互換名稱也正確。"""
+        renames = {old: new for old, new in renames.items() if old != new}
+        if not renames:
+            return
+        cases = " ".join("WHEN ? THEN ?" for _ in renames)
+        marks = ",".join("?" for _ in renames)
+        with self._lock:
+            self._db.execute(f"UPDATE decisions SET chosen = CASE chosen {cases} ELSE chosen END WHERE chosen IN ({marks})",
+                             [text for pair in renames.items() for text in pair] + list(renames))
             self._db.commit()
 
     def load_decision(self, path: Path, fingerprint: tuple[int, int] | None = None) -> tuple[str, str | None] | None:

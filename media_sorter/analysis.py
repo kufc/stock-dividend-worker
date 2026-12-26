@@ -307,6 +307,23 @@ def analyze(
     done = 0
     stop_event = stop_event or threading.Event()
     key = model_key(classifier) if store is not None else ""
+    decisions: dict[int, tuple] = {}  # 要重新辨識的檔案（uid）→ 你上次的決定：算完再套回來
+    if store is not None:
+        store.write_problem = ""
+
+    def apply_decision(item: Item, decision) -> None:
+        if decision and item.status == PENDING and (decision[0] == SKIPPED or decision[1] in names):
+            item.chosen = decision[1] if decision[0] == CONFIRMED else None
+            item.status = decision[0]
+
+    def commit() -> None:
+        """存不進去（磁碟滿了、資料庫被鎖住）不能讓辨識中斷：結果照樣給使用者，只是下次要重算。"""
+        if store is None:
+            return
+        try:
+            store.commit()
+        except Exception as exc:  # noqa: BLE001
+            store.write_problem = store.write_problem or f"{type(exc).__name__}: {exc}"
 
     def frames_of(item: Item) -> int:
         return video_frames if item.kind == "video" else 0
@@ -320,18 +337,19 @@ def analyze(
         item.fingerprint = file_fingerprint(item.path)
         try:
             cached = store.lookup(item.path, key, frames_of(item), item.fingerprint) if item.fingerprint else None
-            decision = store.load_decision(item.path, item.fingerprint) if cached is not None else None
+            # 你的決定跟「用哪個模型算的」無關：檔案內容沒變就有效，就算這次要重新辨識
+            decision = store.load_decision(item.path, item.fingerprint) if item.fingerprint else None
         except Exception:  # noqa: BLE001 - 資料庫讀不出來就當作沒有保存過，照常辨識
             return False
         if cached is None:
+            if decision:
+                decisions[item.uid] = decision
             return False
         item.embedding, item.frames, item.date, item.thumb_file = cached.embedding, cached.frames, cached.date, cached.thumb_file
         item.incomplete = cached.incomplete
         item.cached = True
         _apply_scores(item, class_emb, names, vocab_emb, classifier.logit_scale, other_emb)
-        if decision and item.status == PENDING and (decision[0] == SKIPPED or decision[1] in names):
-            item.chosen = decision[1] if decision[0] == CONFIRMED else None
-            item.status = decision[0]
+        apply_decision(item, decision)
         return True
 
     def checkpoint(item: Item) -> None:
@@ -346,7 +364,8 @@ def analyze(
             thumb_file = store.save_analysis(item.path, item.kind, key, frames_of(item), item.fingerprint,
                                              item.embedding, item.frames, item.date, item.thumbnail,
                                              incomplete=item.incomplete)
-        except Exception:  # noqa: BLE001 - 存不進去（磁碟滿了⋯）不影響這次辨識，只是下次要重算
+        except Exception as exc:  # noqa: BLE001 - 存不進去（磁碟滿了⋯）不影響這次辨識，只是下次要重算
+            store.write_problem = store.write_problem or f"{type(exc).__name__}: {exc}"
             return
         if thumb_file is not None:
             item.thumb_file, item.thumbnail = thumb_file, None
@@ -429,16 +448,12 @@ def analyze(
                 start += len(tensors)
                 _apply_scores(item, class_emb, names, vocab_emb, classifier.logit_scale, other_emb)
                 checkpoint(item)
-            if store is not None:
-                store.commit()  # 這一批的每個檔案都已經落地；之後程式被強制結束也不用重算
+                apply_decision(item, decisions.pop(item.uid, None))
+            commit()  # 這一批的每個檔案都已經落地；之後程式被強制結束也不用重算
             for index, item, _tensors in batch:
                 finish(index, item)
     finally:
-        if store is not None:
-            try:
-                store.commit()
-            except Exception:  # noqa: BLE001
-                pass
+        commit()
         pool.shutdown(wait=False, cancel_futures=True)
     return items
 

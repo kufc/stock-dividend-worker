@@ -380,6 +380,11 @@ counterpart.
    Organizing only copies. The program never overwrites an existing
    file; when a name is taken it moves on to the next number.
 
+・同一個資料夾可以重複整理：分類資料夾裡已經有內容完全相同的複本時，
+　不會再複製第二份。
+   You can organize the same folder again: a file whose identical copy is
+   already in the category folder is not copied a second time.
+
 ・每一次移除（移到回收筒的原檔，或移除這次建立的複本）之前，都會確認
 　「另一份內容逐位元組完全相同的檔案仍然存在」，而且一律送到資源回收筒。
    Before every removal (originals moved to the Recycle Bin, or copies

@@ -119,6 +119,52 @@ class PlannedOp:
     src: Path
     dst: Path
     category: str
+    existing: Path | None = None  # 目的資料夾裡看起來已經有這個檔案的複本（大小與修改時間相同）；執行時逐位元組確認後就不再複製
+
+
+MTIME_TOLERANCE_NS = 2_000_000_000  # FAT／exFAT 的修改時間只精確到 2 秒
+
+
+def _match_existing(files, folder: Path, fingerprints: dict | None) -> dict[Path, Path]:
+    """以前整理過的檔案：目的資料夾裡有大小與修改時間都相同、副檔名也相同的檔案（複製時會保留修改時間）。
+
+    回傳 {原檔: 既有的複本}。每一份既有的複本只對應一個原檔，所以兩個內容相同的原檔不會共用同一份複本。
+    這裡只是「候選」：真正不複製之前，execute 會逐位元組比對，不同就照常複製。
+    """
+    by_size: dict[int, list[tuple[int, Path]]] = {}
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        st = entry.stat(follow_symlinks=False)
+                        by_size.setdefault(st.st_size, []).append((st.st_mtime_ns, Path(entry.path)))
+                except OSError:
+                    continue
+    except OSError:  # 資料夾還不存在（第一次整理）或讀不到
+        return {}
+    if not by_size:
+        return {}
+    for candidates in by_size.values():
+        candidates.sort(key=lambda c: c[1].name)
+    matched: dict[Path, Path] = {}
+    # 檔名相同的先配對：來源裡有兩個內容相同的檔案時，已有的那一份要算在同名的那個頭上
+    names = {c[1].name.casefold() for candidates in by_size.values() for c in candidates}
+    for src, _category, _date in sorted(files, key=lambda f: f[0].name.casefold() not in names):
+        known = (fingerprints or {}).get(os.path.normcase(str(src)))
+        if known is None:
+            try:
+                known = _fingerprint(src)
+            except OSError:
+                continue
+        candidates = by_size.get(known[0], [])
+        usable = [c for c in candidates if abs(c[0] - known[1]) <= MTIME_TOLERANCE_NS
+                  and c[1].suffix.lower() == src.suffix.lower()]
+        if usable:
+            best = min(usable, key=lambda c: (c[1].name.casefold() != src.name.casefold(), abs(c[0] - known[1])))
+            candidates.remove(best)
+            matched[src] = best[1]
+    return matched
 
 
 def plan_operations(
@@ -126,11 +172,14 @@ def plan_operations(
     output_dir: Path,
     rename: bool = True,
     pattern: str = "{分類}_{序號}",
+    fingerprints: dict | None = None,
 ) -> list[PlannedOp]:
     """決定每個檔案的目的地。entries 是 (檔案路徑, 分類, 日期)。
 
     - 每個分類一個子資料夾（名稱只差大小寫或特殊字元的分類會共用同一個資料夾與編號）
     - 重新命名時依日期排序編號；和已存在的檔案撞名會自動往後編號
+    - 以前已經整理進同一個分類資料夾的檔案會標上 existing（見 _match_existing），不再產生第二份
+    fingerprints：{標準化的原檔路徑: (大小, 修改時間)}，已經知道的就不用再問磁碟
     """
     output_dir = Path(output_dir)
     groups: dict[str, list[tuple[Path, str, datetime]]] = {}
@@ -153,7 +202,9 @@ def plan_operations(
         counters: dict[str, int] = {}
         width = max(3, len(str(len(files))))
         limit = len(used) + len(files) + 10
-        files.sort(key=lambda f: (f[2], str(f[0]).lower()))
+        existing = _match_existing(files, folder, fingerprints)
+        # 已經有複本的排最後：它們多半用不到新檔名，不要讓新檔案的編號中間跳號
+        files.sort(key=lambda f: (f[0] in existing, f[2], str(f[0]).lower()))
         for src, category, date in files:
             if rename:
                 ext = src.suffix.lower()
@@ -178,7 +229,7 @@ def plan_operations(
                     candidate = f"{src.stem} ({n}){src.suffix}"
                     n += 1
             used.add(candidate.casefold())
-            ops.append(PlannedOp(src, folder / candidate, category))
+            ops.append(PlannedOp(src, folder / candidate, category, existing.get(src)))
     return ops
 
 
@@ -305,12 +356,15 @@ class ExecuteResult:
     aborted: bool = False
     done_sources: list[Path] = field(default_factory=list)  # 成功處理的原始檔案
     stopped: bool = False  # 使用者要求停止（已完成的部分會保留在紀錄中）
+    created: list[Path] = field(default_factory=list)  # 這次建立的複本
+    already: list[Path] = field(default_factory=list)  # 目的資料夾裡已經有相同內容的複本，所以沒有再複製的原檔
 
 
 # ---------------------------------------------------------------------------- 整理（只複製）
 def free_space_problem(ops: list[PlannedOp], need: int | None = None) -> str | None:
     """複製需要的空間超過目的地剩餘空間時，回傳給使用者看的說明；空間足夠回傳 None。
     need：呼叫端已經知道總大小時傳進來（省掉逐檔再問一次大小，檔案在 NAS 上時差很多）。"""
+    ops = [op for op in ops if op.existing is None]  # 已經有複本的不會再占空間
     if not ops:
         return None
     if need is None:
@@ -358,10 +412,55 @@ def _open_new_log(log_dir: Path):
     for n in range(1000):
         path = log_dir / f"{LOG_PREFIX}{stamp}{'' if n == 0 else f'_{n}'}.csv"
         try:
-            return path, open(path, "x", newline="", encoding="utf-8-sig")
+            return path, open(path, "xb", buffering=0)
         except FileExistsError:
             continue
     raise OSError("無法建立紀錄檔")
+
+
+class _LogWriter:
+    """整理紀錄的寫入：一列一次、直接寫到磁碟。寫到一半失敗（磁碟滿了）就把檔案縮回上一列的結尾，
+    紀錄裡永遠不會留下半列——半列會讓之後接著寫的內容黏在一起，甚至整份讀不出來。"""
+
+    def __init__(self, path: Path, handle):
+        self.path, self._f = path, handle
+
+    def row(self, values: list, sync: bool = True) -> None:
+        text = io.StringIO(newline="")
+        csv.writer(text).writerow(values)
+        data = text.getvalue().encode("utf-8", "surrogatepass")
+        start = self._f.seek(0, os.SEEK_END)
+        if start == 0:
+            data = codecs.BOM_UTF8 + data
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[self._f.write(view):]
+            if sync:
+                os.fsync(self._f.fileno())
+        except OSError:
+            try:
+                self._f.truncate(start)
+            except OSError:
+                pass  # 縮不回去：讀取時會認出檔尾那個不完整的列（見 _parse_log_bytes）
+            raise
+
+    def close(self) -> None:
+        try:
+            self._f.close()
+        except OSError:
+            pass
+
+
+def _drop_partial_tail(handle) -> None:
+    """接著寫之前，把檔尾沒寫完的那一列（沒有換行結尾）去掉。"""
+    size = handle.seek(0, os.SEEK_END)
+    if not size:
+        return
+    handle.seek(0)
+    data = handle.read()
+    if not data.endswith(b"\n"):
+        handle.truncate(data.rfind(b"\n") + 1)
 
 
 def _canonical(path: Path) -> str:
@@ -400,7 +499,8 @@ def execute(
     output_root = _canonical(output_dir) if output_dir is not None else ""
     if append_to is not None:
         log_path = Path(append_to)
-        f = open(log_path, "a", newline="", encoding="utf-8-sig")  # 追加時 Python 不會再寫一次 BOM
+        f = open(log_path, "r+b", buffering=0)
+        _drop_partial_tail(f)
     else:
         log_path, f = _open_new_log(Path(log_dir))
     errors: list[tuple[Path, str]] = []
@@ -408,17 +508,28 @@ def execute(
     aborted = False
     stopped = False
     done_sources: list[Path] = []
+    already: list[Path] = []
+    created: list[Path] = []
     _remove_stale_partials({op.dst.parent for op in ops})
-    with f:
-        writer = csv.writer(f)
+    log = _LogWriter(log_path, f)
+    try:
         if append_to is None:
-            writer.writerow(LOG_FIELDS)
-            f.flush()
+            try:
+                log.row(LOG_FIELDS, sync=False)
+            except OSError:  # 連標題都寫不進去：還沒複製任何東西，不留下空的紀錄檔
+                log.close()
+                log_path.unlink(missing_ok=True)
+                raise
         for i, op in enumerate(ops, 1):
             if stop_event is not None and stop_event.is_set():
                 stopped = True
                 break
             try:
+                if op.existing is not None and _already_copied(op.src, op.existing):
+                    already.append(op.src)  # 逐位元組相同：不再產生第二份，也不寫進這次的紀錄（那一份不是這次建立的）
+                    if on_progress:
+                        on_progress(i, len(ops))
+                    continue
                 if op.dst.exists():
                     raise FileExistsError(f"目的地已有同名檔案：{op.dst}")
                 op.dst.parent.mkdir(parents=True, exist_ok=True)
@@ -427,11 +538,9 @@ def execute(
                 errors.append((op.src, describe_error(exc)))
             else:
                 try:
-                    writer.writerow(["copy", str(op.src), str(op.dst), op.category,
-                                     datetime.now().isoformat(timespec="seconds"), op.dst.stat().st_size,
-                                     source_root, output_root])
-                    f.flush()
-                    os.fsync(f.fileno())
+                    log.row(["copy", str(op.src), str(op.dst), op.category,
+                             datetime.now().isoformat(timespec="seconds"), op.dst.stat().st_size,
+                             source_root, output_root])
                 except OSError as exc:
                     # 原檔沒動，只是多了一份沒被記錄的複本（不會遺失資料）；為免之後的複本都無法復原，停止整理
                     errors.append((op.src, f"已複製到 {op.dst}，但紀錄檔寫入失敗，已停止整理"
@@ -440,12 +549,23 @@ def execute(
                     break
                 done += 1
                 done_sources.append(op.src)
+                created.append(op.dst)
             if on_progress:
                 on_progress(i, len(ops))
+    finally:
+        log.close()
     if done == 0 and append_to is None:
         log_path.unlink(missing_ok=True)
         log_path = None
-    return ExecuteResult(done, errors, log_path, [], aborted, done_sources, stopped)
+    return ExecuteResult(done, errors, log_path, [], aborted, done_sources, stopped, created, already)
+
+
+def _already_copied(src: Path, existing: Path) -> bool:
+    """目的資料夾裡那一份真的跟原檔逐位元組相同（而且不是同一個檔案）。讀不到任何一份就當作沒有，照常複製。"""
+    try:
+        return _same_content(src, existing)
+    except OSError:
+        return False
 
 
 # ---------------------------------------------------------------------------- 讀取紀錄
@@ -524,6 +644,13 @@ def _parse_log_bytes(raw: bytes) -> tuple[list[dict], int]:
                 skipped += 1
     except csv.Error as exc:
         raise ValueError(f"紀錄檔格式不正確：{exc}") from exc
+    # 最後一列沒有換行結尾＝寫到一半（磁碟滿、斷電）。被切斷的可能正好是最後一欄（輸出資料夾），欄位數看起來是齊的，
+    # 但內容不完整；跟其他列不一致時只丟掉這一列，不能因此整份都不能用。
+    if len(rows) > 1 and not text.endswith(("\n", "\r")):
+        last, before = rows[-1], rows[-2]
+        if any(last[k] != before[k] and before[k].startswith(last[k]) for k in ("來源資料夾", "輸出資料夾")):
+            rows.pop()
+            skipped += 1
     roots = {(row["來源資料夾"], row["輸出資料夾"]) for row in rows}
     if len(roots) > 1:
         raise ValueError("紀錄中的來源／輸出資料夾不一致（紀錄可能被修改過）")

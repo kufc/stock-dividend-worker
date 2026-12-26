@@ -51,7 +51,7 @@ def test_same_file_is_planned_once(tmp_path):
 def test_two_runs_in_same_second_keep_separate_logs(tmp_path):
     logs = tmp_path / "logs"
     r1 = execute(plan_operations([(touch(tmp_path / "a.jpg"), "貓", D)], tmp_path / "out"), logs)
-    r2 = execute(plan_operations([(touch(tmp_path / "b.jpg"), "貓", D)], tmp_path / "out"), logs)
+    r2 = execute(plan_operations([(touch(tmp_path / "b.jpg", "另一個檔案"), "貓", D)], tmp_path / "out"), logs)
     assert r1.log_path != r2.log_path and r1.log_path.exists() and r2.log_path.exists()
 
 

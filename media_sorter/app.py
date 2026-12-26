@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import gc
-import io
 import os
 import queue
 import shutil
@@ -17,7 +16,7 @@ import time
 import traceback
 import tkinter as tk
 from collections import Counter, OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -80,7 +79,6 @@ from .views import (
     StatusBar,
     StepHeader,
 )
-from .vocabulary import VOCABULARY
 
 DEFAULT_OUTPUT_NAME = "已分類"
 HELP_FILE = Path(__file__).resolve().parent.parent / "使用說明與免責聲明_Usage-and-Disclaimer.txt"
@@ -126,6 +124,12 @@ class Plan:
     total_bytes: int = 0
     problem: str | None = None
     pending_count: int = 0
+    manual_count: int = 0    # 要複製的檔案裡，你指定分類的
+    unsorted_count: int = 0  # 要複製的檔案裡，AI 沒把握而放到「未分類」的
+
+    def existing_count(self) -> int:
+        """以前已經整理過、目的資料夾裡已經有複本的檔案數（執行時逐位元組確認後不再複製）。"""
+        return sum(op.existing is not None for op in self.ops)
 
 
 @dataclass
@@ -136,7 +140,9 @@ class RunInfo:
     source: Path
     output: Path
     done: int = 0
+    already: int = 0  # 目的資料夾裡已經有相同的複本，沒有再複製的
     done_sources: set = field(default_factory=set)
+    created: set = field(default_factory=set)  # 這次整理建立的複本
     failures: dict = field(default_factory=dict)  # 原檔路徑 → (Path, 說明)
     warnings: list = field(default_factory=list)
     log_path: Path | None = None
@@ -273,6 +279,7 @@ class App:
         self._last_default_output = ""
         self._progress = (0, 0)
         self._candidate_names: list[str] = []
+        self._running_renames: dict[str, str] = {}  # 辨識進行中改過的分類名稱：{開始時的名稱: 現在的名稱}
 
         self.theme = setup_theme(root)
         self.px = self.theme.px
@@ -1296,8 +1303,14 @@ class App:
 
     # ------------------------------------------------------------------ 分類管理
     def set_categories(self, categories: list[Category], renames: dict[str, str] | None = None) -> None:
-        """套用新的分類清單。renames 是 {舊名稱: 新名稱}，改名時已確認的項目會跟著改，不會被清掉。"""
+        """套用新的分類清單。renames 是 {舊名稱: 新名稱}，改名時已確認的項目會跟著改，不會被清掉
+        （包含其他資料夾裡以前指定過、存在工作資料庫的）。"""
         if renames:
+            self._rename_saved_decisions(renames)
+            if self.analysis_running():  # 還沒辨識到的檔案，之後會帶著舊名稱回來（見 _handle_message）
+                pending = self._running_renames
+                chained = {old: renames.get(new, new) for old, new in pending.items()}
+                self._running_renames = {**{o: n for o, n in renames.items() if o not in pending.values()}, **chained}
             for item in self.items:
                 if item.status == CONFIRMED and item.chosen in renames:
                     item.chosen = renames[item.chosen]
@@ -1322,6 +1335,14 @@ class App:
         self.refresh_tree()
         if reverted:
             messagebox.showinfo(APP_NAME, f"有 {reverted} 個你指定過分類的檔案，因為那個分類被刪除而改回 AI 的建議。")
+
+    def _rename_saved_decisions(self, renames: dict[str, str]) -> None:
+        if self.store is None:
+            return
+        try:
+            self.store.rename_decisions(renames)
+        except Exception:  # noqa: BLE001 - 存不進去不能讓改名失敗
+            self.log_error("無法更新保存的分類名稱：\n" + traceback.format_exc())
 
     def refresh_category_buttons(self) -> None:
         names = [c.name for c in self.categories]
@@ -1583,6 +1604,7 @@ class App:
         self._run_id += 1
         self._analysis_active = True
         self.needs_rescore = False
+        self._running_renames = {}
         self._auto_switch = False
         self._progress = (0, 0)
         self._eta_start = None
@@ -1639,8 +1661,12 @@ class App:
             )
             reused = sum(1 for item in results if item.cached)
             note = f"其中 {reused:,} 個沿用上次保存的結果，沒有重算。" if reused else ""
+            problem = getattr(self.store, "write_problem", "") if self.store is not None else ""
+            if problem:
+                self.log_error(f"辨識結果沒有全部存進工作資料庫：{problem}")
+                note += "（有些結果沒能存到磁碟，下次要重新辨識；請檢查磁碟空間。）"
             if stop_event.is_set():
-                post(("done", "已停止。已辨識的檔案可以先檢查與整理；結果已保存，下次會從這裡接續。" if self.store
+                post(("done", "已停止。已辨識的檔案可以先檢查與整理；結果已保存，下次會從這裡接續。" if self.store and not problem
                       else "已停止。已辨識的檔案可以先檢查與整理。"))
             else:
                 post(("done", f"辨識完成！共 {len(paths)} 個檔案，使用：{device}。{note}請檢查分類。"))
@@ -1819,6 +1845,8 @@ class App:
         elif kind == "item":
             index, result = args
             item = self.items[index]
+            if result.chosen in self._running_renames:
+                result.chosen = self._running_renames[result.chosen]
             item.merge_analysis(result)  # 保留使用者在辨識完成前就做的確認／略過
             self.preview_cache.pop(item.uid, None)
             self.update_row(index)
@@ -1930,6 +1958,7 @@ class App:
         source = self._base_dir() or self.source_dir()
         entries = []
         low_count = 0
+        manual, unsure = set(), set()  # 你指定的／AI 沒把握而放到「未分類」的（原檔路徑）
         for it in self.items:
             category, low = planned_category(it, self.categories, self.settings["confidence_threshold"],
                                              self.similarity_floor(), self.low_mode_var.get(), UNSORTED_NAME)
@@ -1940,7 +1969,12 @@ class App:
                 date = it.date or file_date(it.path)
             except OSError:  # 檔案已不在：執行時會回報
                 date = datetime.now()
-            entries.append((it.path.absolute(), category, date))
+            path = it.path.absolute()
+            entries.append((path, category, date))
+            if it.status == CONFIRMED:
+                manual.add(path)
+            elif low and category == UNSORTED_NAME:
+                unsure.add(path)
         plan = Plan([], source, output, pending_count=low_count)
         if _same_folder(output, source):
             plan.problem = ("輸出資料夾不能就是來源資料夾：分類資料夾會跟原檔混在一起，下次辨識還會把整理好的複本再分一次。"
@@ -1952,16 +1986,22 @@ class App:
             return plan
         if not entries:
             return plan
+        # 檔案大小與修改時間在辨識時就記下來了（fingerprint），預覽時不用每個檔案再問一次磁碟；沒有的才問
+        known = {os.path.normcase(str(it.path.absolute())): it.fingerprint for it in self.items if it.fingerprint}
         try:
-            plan.ops = plan_operations(entries, output, rename=rename, pattern=pattern)
+            plan.ops = plan_operations(entries, output, rename=rename, pattern=pattern, fingerprints=known)
         except (OSError, RuntimeError) as exc:
             plan.problem = f"無法規劃整理方式：{exc}"
             return plan
-        # 檔案大小在辨識時就記下來了（fingerprint），預覽時不用每個檔案再問一次磁碟；沒有的才問
-        known = {os.path.normcase(str(it.path.absolute())): it.fingerprint[0] for it in self.items if it.fingerprint}
         for op in plan.ops:
-            size = known.get(os.path.normcase(str(op.src)))
-            if size is None:
+            if op.existing is not None:
+                continue
+            plan.manual_count += op.src in manual
+            plan.unsorted_count += op.src in unsure
+            fingerprint = known.get(os.path.normcase(str(op.src)))
+            if fingerprint is not None:
+                size = fingerprint[0]
+            else:
                 try:
                     size = op.src.stat().st_size
                 except OSError:
@@ -1977,12 +2017,16 @@ class App:
         p = self.page3
         plan = self._compute_plan()
         self.plan = plan
-        n = len(plan.ops)
+        total = len(plan.ops)
+        already = plan.existing_count()
+        n = total - already  # 真的會複製的
         c = Counter(item.status for item in self.items)
         p.pattern_entry.state(["!disabled"] if self.rename_mode_var.get() == "custom" and not self.organizing
                               else ["disabled"])
-        ai = sum(1 for it in self.items if it.status == PENDING and self._category_of(it))
-        p.summary_var.set(f"會複製 {n:,} 個檔案到分類資料夾：AI 分好的 {ai:,} 個、你指定的 {self.confirmed_count():,} 個。")
+        ai = n - plan.manual_count - plan.unsorted_count
+        p.summary_var.set(f"會複製 {n:,} 個檔案到分類資料夾：AI 分好的 {ai:,} 個、你指定的 {plan.manual_count:,} 個"
+                          + (f"、AI 沒把握而放到「{UNSORTED_NAME}」的 {plan.unsorted_count:,} 個" if plan.unsorted_count else "")
+                          + "。" + (f"另外 {already:,} 個以前已經整理過，核對內容相同後不會再複製一份。" if already else ""))
         unanalyzed = sum(1 for it in self.items if it.status == PENDING and not it.analyzed)
         mode = self.low_mode_var.get()
         left = [text for text in (f"已略過 {c[SKIPPED]} 個" if c[SKIPPED] else "",
@@ -2002,18 +2046,21 @@ class App:
         shown = "、".join(f"{name} {count} 個" for name, count in categories.most_common(10))
         if len(categories) > 10:
             shown += f"…等 {len(categories)} 個分類"
-        p.counts_var.set(f"共 {n} 個檔案，分成 {len(categories)} 個分類資料夾：{shown}" if n else "目前沒有要整理的檔案。")
+        p.counts_var.set(f"共 {total} 個檔案，分成 {len(categories)} 個分類資料夾：{shown}" if total else "目前沒有要整理的檔案。")
         p.tree.delete(*p.tree.get_children())
         for op in plan.ops[:MAX_PLAN_ROWS]:
-            p.tree.insert("", "end", values=(op.src.name, f"{op.dst.parent.name}\\{op.dst.name}"))
-        p.tree_note_var.set(f"只顯示前 {MAX_PLAN_ROWS} 個，共 {n} 個。" if n > MAX_PLAN_ROWS else "")
+            target = (f"{op.dst.parent.name}\\{op.dst.name}" if op.existing is None
+                      else f"（已經有了，不再複製）{op.existing.parent.name}\\{op.existing.name}")
+            p.tree.insert("", "end", values=(op.src.name, target))
+        p.tree_note_var.set(f"只顯示前 {MAX_PLAN_ROWS} 個，共 {total} 個。" if total > MAX_PLAN_ROWS else "")
 
         free = self._free_space(plan)
         p.space_var.set(f"實際輸出位置：{plan.output}\n需要空間：{_fmt_size(plan.total_bytes)}"
                         + (f"　輸出位置剩餘：{_fmt_size(free)}" if free is not None else ""))
         p.show_problem(plan.problem or "")
-        ok = bool(n) and not plan.problem and not self.organizing
-        p.copy_btn.configure(text=f"開始複製 {n:,} 個檔案" if n else "開始複製")
+        ok = bool(total) and not plan.problem and not self.organizing
+        p.copy_btn.configure(text=f"開始複製 {n:,} 個檔案" if n
+                             else f"核對 {already:,} 個已整理的檔案" if already else "開始複製")
         if not self.organizing:
             p.copy_btn.state(["!disabled"] if ok else ["disabled"])
         p.hint_var.set(f"會複製到：{plan.output}　原檔不會被更動。" if ok else
@@ -2094,6 +2141,8 @@ class App:
         ops = [op for op in plan.ops if os.path.normcase(str(op.src)) in wanted]
         info = self.run_info
         if info is not None:
+            # 這次整理剛建立的複本屬於別的原檔（來源裡有內容相同的檔案時），不能拿來當作「已經整理過」
+            ops = [replace(op, existing=None) if op.existing in info.created else op for op in ops]
             keep = [op for op in info.ops if str(op.src) in info.done_sources]
             info.ops = keep + ops  # 「完成」頁與之後的重試都以新的計畫為準
         return ops
@@ -2128,8 +2177,11 @@ class App:
         info = self.run_info
         assert info is not None
         done = {str(src) for src in result.done_sources}
+        done |= {str(src) for src in result.already}
         info.done += result.done
+        info.already += len(result.already)
         info.done_sources |= done
+        info.created |= set(result.created)
         for src, message in result.errors:
             info.failures[str(src)] = (src, message)
         for key in done:
@@ -2159,6 +2211,9 @@ class App:
         if info.aborted:
             p.set_banner("danger", "整理中途停止",
                          f"紀錄檔無法寫入，為了安全已停止。已複製 {info.done} 個檔案；原檔都還在原位。")
+        elif not failed and not unattempted and not info.done:
+            p.set_banner("ok", f"沒有需要複製的檔案：{info.already} 個以前都整理過了",
+                         f"已逐一核對，分類資料夾裡的複本跟原檔完全相同：{info.output}")
         elif not failed and not unattempted:
             p.set_banner("ok", f"完成：已複製 {info.done} 個檔案",
                          f"原檔都還在原位，複本放在分類資料夾裡：{info.output}")
@@ -2169,6 +2224,9 @@ class App:
             p.set_banner("warn", f"部分完成：已複製 {info.done}／{total} 個，{failed} 個失敗",
                          "失敗的檔案都沒有被更動。處理原因之後可以按「重試」，已複製好的不會重做。")
         lines = [f"複製成功：{info.done} 個"]
+        if info.already:
+            lines.append(f"以前已經整理過、內容相同，沒有再複製：{info.already} 個"
+                         "（要處理那些檔案的原檔或複本，請用「整理紀錄」裡當時那一份）")
         if failed:
             lines.append(f"失敗：{failed} 個")
         if unattempted:

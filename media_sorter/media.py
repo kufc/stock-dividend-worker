@@ -434,7 +434,11 @@ def looks_incomplete(path: Path) -> bool:
     """JPEG／PNG 的檔尾標記不見了 → 檔案多半是傳到一半、複製中斷。
 
     這種圖 Pillow 仍讀得出上半部（缺的部分補灰色，見 LOAD_TRUNCATED_IMAGES），AI 會照樣給它一個分類，
-    使用者卻不知道圖是壞的。只看檔尾 64 KB 找結尾標記，不解碼；判斷不出來（其他格式、讀不到）一律當成完整。
+    使用者卻不知道圖是壞的。只找結尾標記，不解碼；判斷不出來（其他格式、讀不到）一律當成完整。
+
+    先看檔尾 64 KB（大部分的檔案這樣就有答案）；沒有才從影像資料開始處往後找：手機的「動態照片」在 JPEG 結尾
+    之後還接著一段影片，結尾標記離檔尾好幾 MB。JPEG 只在「影像資料開始之後」找，嵌在 EXIF 裡的小縮圖自己也有
+    結尾標記，不能算。
     """
     ext = path.suffix.lower()
     if ext not in (".jpg", ".jpeg", ".png"):
@@ -443,12 +447,44 @@ def looks_incomplete(path: Path) -> bool:
         with open(path, "rb") as f:
             f.seek(0, os.SEEK_END)
             size = f.tell()
-            f.seek(max(0, size - 65536))
-            tail = f.read()
+            marker, start = (b"IEND", 0) if ext == ".png" else (b"\xff\xd9", _jpeg_scan_start(f, size))
+            if start is None:
+                return False
+            f.seek(max(start, size - 65536))
+            if marker in f.read():
+                return False
+            f.seek(start)
+            previous = b""
+            while block := f.read(1 << 20):
+                if marker in previous + block:
+                    return False
+                previous = block[-3:]
     except OSError:
         return False
-    marker = b"IEND" if ext == ".png" else b"\xff\xd9"
-    return marker not in tail
+    return True
+
+
+def _jpeg_scan_start(f, size: int) -> int | None:
+    """JPEG 第一段影像資料（SOS）開始的位置。開頭的標頭就不完整時回傳檔尾（＝找不到結尾）；不是 JPEG 回傳 None。"""
+    f.seek(0)
+    if f.read(2) != b"\xff\xd8":
+        return None
+    position = 2
+    while position + 4 <= size:
+        f.seek(position)
+        head = f.read(4)
+        if head[0] != 0xFF:
+            return None  # 標頭格式跟預期不同：不判斷
+        if head[1] == 0xFF:  # 填充位元組
+            position += 1
+            continue
+        if head[1] == 0xDA:
+            return position
+        if head[1] == 0x01 or 0xD0 <= head[1] <= 0xD8:  # 沒有長度欄位的標記
+            position += 2
+            continue
+        position += 2 + int.from_bytes(head[2:4], "big")
+    return size
 
 
 def load_media(path: Path, kind: str, video_frames: int = 8) -> LoadedMedia:

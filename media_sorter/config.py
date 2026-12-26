@@ -211,16 +211,26 @@ def _write_json(path: Path, data) -> None:
 
 def load_categories(path: Path = CATEGORIES_FILE) -> list[Category]:
     data = _read_json(path)
+    defaults = [Category(c.name, list(c.prompts)) for c in DEFAULT_CATEGORIES]
     if not isinstance(data, dict) or not isinstance(data.get("categories"), list) or not data["categories"]:
-        return [Category(c.name, list(c.prompts)) for c in DEFAULT_CATEGORIES]
+        return defaults
     categories = []
     for entry in data["categories"]:
         if not isinstance(entry, dict):
             continue
         name = " ".join(str(entry.get("name", "")).split())  # 名稱中的換行、定位字元一律換成空白
         if name:
-            categories.append(Category(name, upgrade_prompts(name, [str(p) for p in entry.get("prompts", [])])))
-    return categories
+            categories.append(Category(name, upgrade_prompts(name, _prompt_list(entry.get("prompts")))))
+    return categories or defaults
+
+
+def _prompt_list(value) -> list[str]:
+    """補充說明應該是清單；別人分享或手動改過的檔案可能是一段文字（一行一句）或空值，都要讀得進來。"""
+    if isinstance(value, str):
+        return [line.strip() for line in value.splitlines() if line.strip()]
+    if isinstance(value, (list, tuple)):
+        return [str(p) for p in value if p is not None]
+    return []
 
 
 def save_categories(categories: list[Category], path: Path = CATEGORIES_FILE) -> None:
@@ -230,7 +240,7 @@ def save_categories(categories: list[Category], path: Path = CATEGORIES_FILE) ->
 def _clamped_int(value, low: int, high: int, default: int) -> int:
     try:
         return max(low, min(high, int(value)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError：Infinity
         return default
 
 
@@ -249,13 +259,16 @@ def load_settings(path: Path = SETTINGS_FILE) -> dict:
         settings.update({k: v for k, v in data.items() if k in DEFAULT_SETTINGS})
         # 舊版的預設門檻是 0.5。設定檔裡的 0.5 分不出是「沒改過」還是「特地選的」；因為新預設比較保守
         # （多一些檔案進「需檢查」，不會讓任何檔案被分錯），所以舊設定檔的 0.5 一律升級成新預設，只做這一次。
-        if data.get("defaults_version", 1) < 2 and settings.get("confidence_threshold") == 0.5:
+        if _clamped_int(data.get("defaults_version", 1), 0, 1000, 1) < 2 and settings.get("confidence_threshold") == 0.5:
             settings["confidence_threshold"] = DEFAULT_SETTINGS["confidence_threshold"]
     settings["defaults_version"] = DEFAULT_SETTINGS["defaults_version"]
     settings["batch_size"] = _clamped_int(settings.get("batch_size"), 1, 256, DEFAULT_SETTINGS["batch_size"])
     settings["video_frames"] = _clamped_int(settings.get("video_frames"), 1, 32, DEFAULT_SETTINGS["video_frames"])
     settings["confidence_threshold"] = _clamped_float(
         settings.get("confidence_threshold"), 0.05, 0.95, DEFAULT_SETTINGS["confidence_threshold"])
+    for key in ("model", "rename_mode", "thumb_size", "output_dir", "last_folder"):  # 這些一定是文字
+        if not isinstance(settings.get(key), str):
+            settings[key] = DEFAULT_SETTINGS[key]
     if settings.get("model") not in MODEL_CHOICES:
         settings["model"] = DEFAULT_SETTINGS["model"]
     if settings.get("rename_mode") not in RENAME_MODES:
