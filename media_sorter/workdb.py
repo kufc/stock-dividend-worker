@@ -113,7 +113,9 @@ class WorkStore:
         self.db_path = self.folder / DB_NAME
         self._lock = threading.RLock()
         self.write_problem = ""  # 這一輪辨識有結果存不進來的原因（磁碟滿了⋯）；空的＝都存好了
-        self._renames: list[dict[str, str]] = []  # 開啟之後改過的分類名稱，依序（見 renamed）
+        self._unsaved: dict[str, tuple] = {}  # 存不進磁碟的決定：{path_key: (指紋, 狀態, 分類)}
+        self._unsaved_renames: list[dict[str, str | None]] = []  # 還沒套用到資料庫的改名
+        self._renames: list[dict[str, str | None]] = []  # 開啟之後改過的分類名稱，依序（見 renamed）
         self.recreated_from: Path | None = None  # 舊資料庫壞掉時，被改名保留的那一份
         self.folder.mkdir(parents=True, exist_ok=True)
         self.thumbs.mkdir(exist_ok=True)
@@ -268,33 +270,80 @@ class WorkStore:
             self._db.commit()
 
     # ------------------------------------------------------------------ 你的修改
+    # 磁碟滿或資料庫被鎖住時，決定與改名先留在記憶體（_unsaved、_unsaved_renames），讀取時一起算進去，之後再補存。
+    # 規則：_unsaved 裡一律是現在的分類名稱；資料庫裡的名稱還沒套用 _unsaved_renames。每次寫入都先補上改名，所以兩者不會混在一起。
     def save_decision(self, path: Path, status: str, chosen: str | None,
                       fingerprint: tuple[int, int] | None = None) -> None:
-        """你指定了分類或略過 → 立刻寫入；改回「待確認」→ 刪掉那一筆。"""
+        """你指定了分類或略過 → 立刻寫入；改回「待確認」→ 刪掉那一筆。寫不進去會丟出例外，但決定留在記憶體，不會不見。"""
+        if status in DECISION_STATUSES:
+            fingerprint = fingerprint or file_fingerprint(path)
+            if fingerprint is None:
+                return
         key = path_key(path)
         with self._lock:
-            if status not in DECISION_STATUSES:
-                self._db.execute("DELETE FROM decisions WHERE path_key=?", (key,))
-            else:
-                fingerprint = fingerprint or file_fingerprint(path)
-                if fingerprint is None:
-                    return
-                self._db.execute("INSERT OR REPLACE INTO decisions VALUES (?,?,?,?,?,?)",
-                                 (key, fingerprint[0], fingerprint[1], status, chosen, _now()))
-            self._db.commit()
+            self._unsaved[key] = fingerprint, status, chosen
+            self._write_decisions([key])
 
     def rename_decisions(self, renames: dict[str, str]) -> None:
-        """分類改名：所有資料夾裡指定過舊名稱的檔案一起改（不只目前開著的清單）。同時互換名稱也正確。"""
-        renames = {old: new for old, new in renames.items() if old != new}
-        if not renames:
+        """分類改名：所有資料夾裡指定過舊名稱的檔案一起改（不只目前開著的清單）。同時互換名稱也正確。
+
+        新名稱如果是以前刪掉的分類用過的，那時留下的決定不算數：不能讓它們變成指向現在這個不同的分類。"""
+        steps: dict[str, str | None] = {old: new for old, new in renames.items() if old != new}
+        if not steps:
             return
-        cases = " ".join("WHEN ? THEN ?" for _ in renames)
-        marks = ",".join("?" for _ in renames)
+        steps.update({new: None for new in renames.values() if new not in renames})
         with self._lock:
-            self._db.execute(f"UPDATE decisions SET chosen = CASE chosen {cases} ELSE chosen END WHERE chosen IN ({marks})",
-                             [text for pair in renames.items() for text in pair] + list(renames))
+            self._renames.append(steps)
+            self._unsaved_renames.append(steps)
+            for key, (fingerprint, status, chosen) in self._unsaved.items():
+                if chosen in steps:
+                    chosen = steps[chosen]
+                    self._unsaved[key] = fingerprint, status if chosen else "", chosen
+            self._write_decisions([])
+
+    def has_unsaved(self) -> bool:
+        with self._lock:
+            return bool(self._unsaved or self._unsaved_renames)
+
+    def save_unsaved(self) -> bool:
+        """把之前存不進去的補存一次。回傳是否全部存好了。"""
+        with self._lock:
+            if self._unsaved or self._unsaved_renames:
+                try:
+                    self._write_decisions(list(self._unsaved))
+                except Exception:  # noqa: BLE001 - 還是不行：留著下次再試
+                    return False
+        return True
+
+    def _write_decisions(self, keys: list[str]) -> None:
+        """在同一筆交易裡補上改名並寫入這些決定：要嘛全部成功，要嘛完全沒寫（改名重複套用會把互換的名稱換回去）。"""
+        try:
+            for steps in self._unsaved_renames:
+                gone = [old for old, new in steps.items() if new is None]
+                kept = [(old, new) for old, new in steps.items() if new is not None]
+                self._db.execute(f"DELETE FROM decisions WHERE chosen IN ({','.join('?' * len(gone))})", gone)
+                self._db.execute(
+                    f"UPDATE decisions SET chosen = CASE chosen {'WHEN ? THEN ? ' * len(kept)} ELSE chosen END "
+                    f"WHERE chosen IN ({','.join('?' * len(kept))})",
+                    [text for pair in kept for text in pair] + [old for old, _new in kept])
+            for key in keys:
+                fingerprint, status, chosen = self._unsaved[key]
+                if status not in DECISION_STATUSES:
+                    self._db.execute("DELETE FROM decisions WHERE path_key=?", (key,))
+                else:
+                    self._db.execute("INSERT OR REPLACE INTO decisions VALUES (?,?,?,?,?,?)",
+                                     (key, fingerprint[0], fingerprint[1], status, chosen, _now()))
             self._db.commit()
-            self._renames.append(renames)
+        except Exception as exc:
+            self.write_problem = self.write_problem or f"{type(exc).__name__}: {exc}"  # 同一筆交易裡的辨識結果也沒存到
+            try:
+                self._db.rollback()
+            except sqlite3.Error:
+                pass
+            raise
+        self._unsaved_renames.clear()
+        for key in keys:
+            del self._unsaved[key]
 
     @property
     def rename_epoch(self) -> int:
@@ -303,7 +352,7 @@ class WorkStore:
             return len(self._renames)
 
     def renamed(self, name: str | None, since: int, until: int | None = None) -> str | None:
-        """第 since 次改名之後的名稱 name，到第 until 次（預設：現在）叫什麼。"""
+        """第 since 次改名之後的名稱 name，到第 until 次（預設：現在）叫什麼；那個分類已經不在（名稱被別的分類用走）回傳 None。"""
         with self._lock:
             steps = self._renames[since:until]
         for renames in steps:
@@ -319,12 +368,23 @@ class WorkStore:
         fingerprint = fingerprint or file_fingerprint(path)
         if fingerprint is None:
             return None
+        key = path_key(path)
         with self._lock:
-            row = self._db.execute("SELECT size, mtime_ns, status, chosen FROM decisions WHERE path_key=?",
-                                   (path_key(path),)).fetchone()
-        if row is None or (row[0], row[1]) != fingerprint or row[2] not in DECISION_STATUSES:
+            if key in self._unsaved:
+                known, status, chosen = self._unsaved[key]
+            else:
+                row = self._db.execute("SELECT size, mtime_ns, status, chosen FROM decisions WHERE path_key=?",
+                                       (key,)).fetchone()
+                if row is None:
+                    return None
+                known, status, chosen = (row[0], row[1]), row[2], row[3]
+                for steps in self._unsaved_renames:
+                    if chosen in steps:
+                        chosen = steps[chosen]
+                        status = status if chosen else ""
+        if status not in DECISION_STATUSES or known != fingerprint:
             return None
-        return row[2], row[3]
+        return status, chosen
 
     # ------------------------------------------------------------------ 維護
     def count_cached(self, folder: Path) -> int:
@@ -392,6 +452,8 @@ class WorkStore:
             self._db.execute("DELETE FROM files")
             self._db.execute("DELETE FROM decisions")
             self._db.commit()
+            self._unsaved.clear()
+            self._unsaved_renames.clear()
             self._db.execute("VACUUM")
         for sub in self.thumbs.iterdir() if self.thumbs.is_dir() else ():
             if sub.is_dir():

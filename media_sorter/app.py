@@ -280,7 +280,6 @@ class App:
         self._last_default_output = ""
         self._progress = (0, 0)
         self._candidate_names: list[str] = []
-        self._unsaved: dict[int, Item] = {}  # 決定存不進工作資料庫的檔案（磁碟滿了⋯），稍後再試
         self._unsaved_job = None
 
         self.theme = setup_theme(root)
@@ -612,36 +611,27 @@ class App:
             return
         try:
             self.store.save_decision(item.path, item.status, item.chosen, item.fingerprint)
-            self._unsaved.pop(item.uid, None)
-        except Exception:  # noqa: BLE001 - 存不進去不能讓介面的操作失敗
-            self._unsaved[item.uid] = item
-            if self._unsaved_job is None:
-                self._unsaved_job = self.root.after(500, self._warn_unsaved)
+        except Exception:  # noqa: BLE001 - 存不進去不能讓介面的操作失敗（決定留在 store 的記憶體裡，之後補存）
+            self._schedule_unsaved()
             if not getattr(self, "_decision_save_failed", False):
                 self._decision_save_failed = True
                 self.log_error("無法保存你的修改到工作資料庫（之後的修改也可能沒有保存）：\n" + traceback.format_exc())
 
-    def _save_unsaved_decisions(self) -> None:
-        """剛才存不進去的決定再試一次（使用者可能已經清出空間）。"""
-        for uid, item in list(self._unsaved.items()):
-            try:
-                self.store.save_decision(item.path, item.status, item.chosen, item.fingerprint)
-            except Exception:  # noqa: BLE001 - 還是不行：留著下次再試
-                return
-            self._unsaved.pop(uid, None)
+    def _schedule_unsaved(self) -> None:
+        if self._unsaved_job is None:
+            self._unsaved_job = self.root.after(500, self._warn_unsaved)
 
     def _warn_unsaved(self) -> None:
         """你改的分類沒存到磁碟：再試一次，還是不行就說清楚（只跳一次視窗），之後每 10 秒默默再試。"""
         self._unsaved_job = None
-        self._save_unsaved_decisions()
-        if not self._unsaved:
+        if self.store is None or self.store.save_unsaved():
             self._unsaved_warned = False
             return
         self._unsaved_job = self.root.after(10_000, self._warn_unsaved)
         if not getattr(self, "_unsaved_warned", False):
             self._unsaved_warned = True
-            messagebox.showwarning(APP_NAME, f"你剛才改的分類有 {len(self._unsaved)} 個沒能存到磁碟（磁碟可能滿了）。"
-                                             "這次整理不受影響，但關閉程式後就會遺失。請清出一些空間，程式會自動再存一次。")
+            messagebox.showwarning(APP_NAME, "你剛才改的分類沒能存到磁碟（磁碟可能滿了）。這次整理不受影響，"
+                                             "但如果關閉程式前還是存不進去就會遺失。請清出一些空間，程式會自動再存一次。")
 
     # ------------------------------------------------------------------ 從你的修正學習（同一批檔案內）
     def _schedule_learning(self) -> None:
@@ -1338,6 +1328,8 @@ class App:
             for item in self.items:
                 if item.status == CONFIRMED and item.chosen in renames:
                     item.chosen = renames[item.chosen]
+                elif item.status == CONFIRMED and item.chosen in renames.values():  # 那個分類刪掉了，名稱給了別的分類
+                    item.status, item.chosen = PENDING, None
         self.categories = categories
         self._save_file(save_categories, categories, "分類清單")
         self.refresh_category_buttons()
@@ -1367,8 +1359,7 @@ class App:
             self.store.rename_decisions(renames)
         except Exception:  # noqa: BLE001 - 存不進去不能讓改名失敗
             self.log_error("無法更新保存的分類名稱：\n" + traceback.format_exc())
-            messagebox.showwarning(APP_NAME, "分類改名了，但以前在其他資料夾指定過的分類沒能一起改名（存不進磁碟）。"
-                                             "請檢查磁碟空間；那些檔案下次會照 AI 的建議顯示，需要重新指定。")
+            self._schedule_unsaved()  # 改名留在 store 的記憶體裡：讀取時照樣算進去，有空間時補存
 
     def _save_file(self, save, data, what: str) -> None:
         """寫設定檔。寫不進去（磁碟滿了）不能讓操作做到一半就中斷：這次照用，但要告訴使用者沒存到。"""
@@ -1440,7 +1431,7 @@ class App:
     def on_settings_saved(self, settings: dict) -> None:
         model_changed = settings["model"] != self.settings["model"]
         self.settings.update(settings)
-        save_settings(self.settings)
+        self._save_file(save_settings, self.settings, "設定")
         if model_changed:
             self._start_model_status()
             if self.items:
@@ -1619,7 +1610,6 @@ class App:
         self.settings["last_folder"] = str(folder)
         self.settings["include_subfolders"] = self.subfolders_var.get()
         self._save_file(save_settings, self.settings, "設定")
-        self._save_unsaved_decisions()
         self.session_source = folder
         self.run_info = None
         self.plan = None
@@ -2063,9 +2053,11 @@ class App:
         p.pattern_entry.state(["!disabled"] if self.rename_mode_var.get() == "custom" and not self.organizing
                               else ["disabled"])
         ai = n - plan.manual_count - plan.unsorted_count
-        p.summary_var.set(f"會複製 {n:,} 個檔案到分類資料夾：AI 分好的 {ai:,} 個、你指定的 {plan.manual_count:,} 個"
+        p.summary_var.set("" if already and not n else f"會複製 {n:,} 個檔案到分類資料夾：AI 分好的 {ai:,} 個、你指定的 {plan.manual_count:,} 個"
                           + (f"、AI 沒把握而放到「{UNSORTED_NAME}」的 {plan.unsorted_count:,} 個" if plan.unsorted_count else "")
-                          + "。" + (f"另外 {already:,} 個看起來以前已經整理過：開始後會逐一核對內容，相同的不再複製，不同的才複製。" if already else ""))
+                          + "。")
+        p.summary_var.set(p.summary_var.get()
+                          + (f"{'另外' if n else '沒有新的檔案。這'} {already:,} 個看起來以前已經整理過：開始後會逐一核對內容，相同的不再複製，不同的才複製。" if already else ""))
         unanalyzed = sum(1 for it in self.items if it.status == PENDING and not it.analyzed)
         mode = self.low_mode_var.get()
         left = [text for text in (f"已略過 {c[SKIPPED]} 個" if c[SKIPPED] else "",
@@ -2590,7 +2582,7 @@ class App:
             worker = getattr(self, "worker", None)
             if worker is not None and worker.is_alive():
                 worker.join(timeout=2)  # 讓辨識中的那一批寫完再關資料庫（最多等 2 秒，不讓視窗卡著關不掉）
-            self._save_unsaved_decisions()
+            self.store.save_unsaved()
             self.store.close()
         try:
             for job in self.root.tk.splitlist(self.root.tk.call("after", "info")):

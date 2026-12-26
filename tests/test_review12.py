@@ -319,6 +319,20 @@ def _full(*_args, **_kwargs):
     raise sqlite3.OperationalError(NO_SPACE)
 
 
+def fill_disk(m, store):
+    """資料庫的寫入一律失敗（讀取照常），跟磁碟滿了一樣：失敗在真正執行 SQL 的地方。"""
+    real = store._db
+
+    class Full:
+        def execute(self, sql, *args):
+            return real.execute(sql, *args) if sql.lstrip().startswith("SELECT") else _full()
+
+        def __getattr__(self, name):
+            return _full if name == "commit" else getattr(real, name)
+
+    m.setattr(store, "_db", Full())
+
+
 @needs_display
 @pytest.mark.parametrize("stop", [False, True])
 def test_the_user_is_told_when_results_are_not_saved(app, tmp_path, monkeypatch, stop):
@@ -353,13 +367,13 @@ def test_unsaved_choices_are_reported_and_saved_later(app, tmp_path, monkeypatch
     shown = []
     monkeypatch.setattr(messagebox, "showwarning", lambda title, text, **k: shown.append(text))
     with monkeypatch.context() as m:
-        m.setattr(app.store, "save_decision", _full)
+        fill_disk(m, app.store)
         app.tree.select_all()
         app.assign("綠")
         pump(app.root, lambda: shown)
-    assert len(shown) == 1 and "3 個沒能存到磁碟" in shown[0]
+    assert len(shown) == 1 and "沒能存到磁碟" in shown[0]
     app._warn_unsaved()  # 空間清出來之後
-    assert not app._unsaved and all(app.store.load_decision(it.path) == (CONFIRMED, "綠") for it in app.items)
+    assert not app.store.has_unsaved() and all(app.store.load_decision(it.path) == (CONFIRMED, "綠") for it in app.items)
 
 
 def test_saved_choices_come_back_even_when_nothing_can_be_written(tmp_path, monkeypatch):
@@ -478,3 +492,153 @@ def test_a_full_disk_does_not_break_changing_categories(app, tmp_path, monkeypat
     monkeypatch.setattr(app_module, "save_categories", lambda c: (_ for _ in ()).throw(OSError(errno.ENOSPC, "full")))
     app.set_categories([Category("甲"), Category("乙"), Category("丙")])
     assert [c.name for c in app.categories] == ["甲", "乙", "丙"] and "分類清單沒能存到磁碟" in shown[0]
+
+
+# ------------------------------------------------------------------ 存不進去時改分類、改名、重新辨識（第二輪驗證）
+SWAPPED = [Category("綠"), Category("紅"), Category("藍")], {"紅": "綠", "綠": "紅"}
+
+
+@needs_display
+def test_choices_made_on_a_full_disk_follow_renames_and_restarts(app, tmp_path, monkeypatch):
+    from tkinter import messagebox
+
+    monkeypatch.setattr(messagebox, "showwarning", lambda *a, **k: None)
+    one, two = tmp_path / "one", tmp_path / "two"
+    for folder in (one, two):
+        for i in range(2):
+            make_image(folder / f"{i}.png", (250, i, 10))
+
+    def shown():
+        return {(it.status, it.chosen) for it in app.items}
+
+    run_analysis(app, two)
+    app.tree.select_all()
+    app.assign("綠")  # 這時還存得進去
+    run_analysis(app, one)
+    with monkeypatch.context() as m:
+        fill_disk(m, app.store)
+        app.tree.select_all()
+        app.assign("綠")
+        run_analysis(app, one)  # 還沒存就重新辨識：決定還在
+        assert shown() == {(CONFIRMED, "綠")}
+        app.set_categories(*SWAPPED)
+        assert shown() == {(CONFIRMED, "紅")}
+        for folder in (two, one):  # 另一個資料夾裡早就存好的也跟著改
+            run_analysis(app, folder)
+            assert shown() == {(CONFIRMED, "紅")}, folder
+        assert not app.store.save_unsaved()
+    app.tree.select_all()
+    app.assign("藍")  # 有空間之後的新決定，不能被之後的補存蓋掉
+    assert app.store.save_unsaved() and app.store.save_unsaved()
+    for folder, name in ((one, "藍"), (two, "紅")):
+        run_analysis(app, folder)
+        assert shown() == {(CONFIRMED, name)}
+    app.store.close()
+    app.store = WorkStore(tmp_path / "analysis-cache")
+    assert app.store.load_decision(one / "0.png")[1] == "藍" and app.store.load_decision(two / "0.png")[1] == "紅"
+
+
+def test_store_matches_a_model_when_the_disk_comes_and_goes(tmp_path, monkeypatch):
+    for seed in range(40):
+        rng = random.Random(seed)
+        store = WorkStore(tmp_path / str(seed))
+        files = [make_image(tmp_path / f"{i}.png", (i, 1, 1)) for i in range(5)]
+        names, expected = ["a", "b", "c"], {}
+        context = None
+        for _step in range(40):
+            action = rng.random()
+            try:
+                if action < 0.15:
+                    if context is None:
+                        context = pytest.MonkeyPatch()
+                        fill_disk(context, store)
+                    else:
+                        context.undo()
+                        context = None
+                elif action < 0.7:
+                    path = rng.choice(files)
+                    choice = rng.choice([(CONFIRMED, rng.choice(names)), ("skipped", None), (PENDING, None)])
+                    expected[path] = None if choice[0] == PENDING else choice
+                    store.save_decision(path, *choice)
+                elif action < 0.9:  # 改名：互換、改成新的、改成刪掉的分類用過的名稱
+                    new = rng.sample("abcdef", 3)
+                    renames = {o: n for o, n in zip(names, new, strict=True) if o != n}
+                    for path, choice in expected.items():
+                        if choice and choice[1]:
+                            expected[path] = (CONFIRMED, renames.get(choice[1], choice[1]))
+                    names = new
+                    store.rename_decisions(renames)
+                else:
+                    store.save_unsaved()
+            except sqlite3.OperationalError:
+                assert context is not None
+            assert {p: store.load_decision(p) for p in files} == {p: expected.get(p) for p in files}, seed
+        if context is not None:
+            context.undo()
+        assert store.save_unsaved() and not store.has_unsaved()
+        store.close()
+        store = WorkStore(tmp_path / str(seed))
+        assert {p: store.load_decision(p) for p in files} == {p: expected.get(p) for p in files}, seed
+        store.close()
+
+
+@needs_display
+@pytest.mark.parametrize("at_once", [False, True])
+def test_a_deleted_category_does_not_come_back_as_another(app, tmp_path, at_once):
+    one, two = tmp_path / "one", tmp_path / "two"
+    for folder in (one, two):
+        make_image(folder / "a.png", (250, 1, 10))
+        run_analysis(app, folder)
+        app.tree.select_all()
+        app.assign("綠")
+    if not at_once:
+        app.set_categories([Category("紅"), Category("藍")])
+    app.set_categories([Category("紅"), Category("綠")], {"藍": "綠"})
+    for folder in (None, one, two):
+        if folder:
+            run_analysis(app, folder)
+        assert (app.items[0].status, app.items[0].chosen) == (PENDING, None)
+
+
+def test_record_cut_inside_any_character_is_readable(tmp_path):
+    src = tmp_path / "src"
+    files = [make_image(src / "a.png", (1, 1, 1)), odd_name(src)]
+    _, result = organize(files, src, tmp_path / "out", tmp_path / "logs")
+    raw = result.log_path.read_bytes()
+    for cut in range(raw[:-2].rfind(b"\n") + 1, len(raw)):
+        assert len(organizer._parse_log_bytes(raw[:cut])[0]) >= 1, cut
+
+
+@needs_display
+def test_unsaved_choices_are_saved_when_closing(app, tmp_path, monkeypatch):
+    src = tmp_path / "p"
+    a = make_image(src / "a.png", (250, 1, 10))
+    run_analysis(app, src)
+    with monkeypatch.context() as m:
+        fill_disk(m, app.store)
+        app.tree.select_all()
+        app.assign("綠")
+    app.shutdown()
+    store = WorkStore(tmp_path / "analysis-cache")
+    assert store.load_decision(a) == (CONFIRMED, "綠")
+    store.close()
+
+
+@needs_display
+def test_retry_does_not_share_a_copy_that_was_already_counted(app, tmp_path, monkeypatch):
+    src = tmp_path / "p"
+    a = make_image(src / "a.png", (250, 1, 10))
+    run_analysis(app, src)
+    copy_all(app)
+    b = src / "b.png"  # 內容、大小、時間都跟 a 一樣，但還沒有自己的複本
+    b.write_bytes(a.read_bytes())
+    os.utime(b, ns=(a.stat().st_atime_ns, a.stat().st_mtime_ns))
+    run_analysis(app, src)
+    with monkeypatch.context() as m:
+        _fail(m, "b.png")
+        copy_all(app)
+    assert app.run_info.already == 1 and len(app.run_info.failures) == 1
+    app.retry_remaining()
+    pump(app.root, lambda: not app.organizing)
+    assert app.run_info.done == 1 and app.run_info.already == 1
+    assert len(list((src / "已分類").rglob("*.png"))) == 2

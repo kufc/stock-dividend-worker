@@ -673,7 +673,7 @@ def _decode_bytes(raw: bytes) -> str:
     try:
         return body.decode("utf-8", "surrogatepass")  # 檔名可能有殘缺的字元（只有一半的表情符號），寫入時也照樣寫
     except UnicodeDecodeError as exc:
-        if exc.reason == "unexpected end of data" and exc.end == len(body):
+        if exc.start >= len(body) - 3:  # 一個字最多四個位元組：錯在最後三個以內就是被切斷的字（殘缺的字元切斷時原因不同）
             try:
                 return body[:exc.start].decode("utf-8", "surrogatepass")
             except UnicodeDecodeError:

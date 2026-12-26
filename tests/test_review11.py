@@ -137,7 +137,7 @@ def test_second_run_in_the_app_says_nothing_to_copy(app, tmp_path):
     run_analysis(app, src)
     assert app.show_step(3)
     assert app.page3.copy_btn.cget("text") == "核對 3 個已整理的檔案" and app.plan.total_bytes == 0
-    assert "會複製 0 個檔案" in app.page3.summary_var.get() and "3 個看起來以前已經整理過" in app.page3.summary_var.get()
+    assert "沒有新的檔案" in app.page3.summary_var.get() and "3 個看起來以前已經整理過" in app.page3.summary_var.get()
     app.start_copy()
     pump(app.root, lambda: not app.organizing and app.step == 4)
     assert "沒有需要複製的檔案" in app.page4.banner_title.get() and not app.items
